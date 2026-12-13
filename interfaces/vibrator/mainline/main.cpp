@@ -25,10 +25,7 @@ int main() {
             vib->asBinder().get(), Vibrator::makeServiceName("default").c_str());
     CHECK_EQ(status, STATUS_OK);
 
-    auto managedVib = ndk::SharedRefBase::make<Vibrator>();
-    managedVib->init();
-
-    auto vibManager = ndk::SharedRefBase::make<VibratorManager>(std::move(managedVib));
+    auto vibManager = ndk::SharedRefBase::make<VibratorManager>(vib);
     status = AServiceManager_addService(vibManager->asBinder().get(),
                                         VibratorManager::makeServiceName("default").c_str());
     CHECK_EQ(status, STATUS_OK);

@@ -11,6 +11,7 @@
 #include <linux/input.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -74,6 +75,8 @@ class Vibrator : public BnVibrator {
 
   private:
     mutable std::mutex mMutex;
+    std::condition_variable mCv;
+    uint64_t mGeneration GUARDED_BY(mMutex) = 0;
     bool mIsVibrating GUARDED_BY(mMutex) = false;
     int32_t mCapabilities GUARDED_BY(mMutex) = 0;
     std::shared_ptr<IVibratorCallback> mVibrationCallback GUARDED_BY(mMutex) = nullptr;
@@ -82,8 +85,8 @@ class Vibrator : public BnVibrator {
     ::android::base::unique_fd mEventFd;
     std::string mDevicePath;
     std::string mDeviceName;
-    int mLastEffectId = -1;
-    float mCurrentAmplitude = 1.0f;
+    int mLastEffectId GUARDED_BY(mMutex) = -1;
+    float mCurrentAmplitude GUARDED_BY(mMutex) = 1.0f;
     std::atomic<bool> mExternalControlEnabled{false};
 
     uint8_t mFfBits[(FF_MAX + 7) / 8] = {};
@@ -102,12 +105,22 @@ class Vibrator : public BnVibrator {
     bool findDevice();
     bool queryCapabilities();
     void loadProperties();
-    bool uploadEffect(int32_t durationMs, float amplitude);
-    bool playEffect(int effectId);
-    bool stopEffect();
-    bool eraseEffect(int effectId);
+    bool uploadEffectLocked(int32_t durationMs, float amplitude) REQUIRES(mMutex);
+    bool playEffectLocked(int effectId) REQUIRES(mMutex);
+    bool stopEffectLocked() REQUIRES(mMutex);
+    bool eraseEffectLocked(int effectId) REQUIRES(mMutex);
 
-    void dispatchVibrate(int32_t timeoutMs, const std::shared_ptr<IVibratorCallback>& callback);
+    uint64_t beginVibrationLocked(const std::shared_ptr<IVibratorCallback>& callback,
+                                  std::shared_ptr<IVibratorCallback>* prevCallback,
+                                  std::shared_ptr<IVibratorCallback>* prevGlobalCallback)
+            REQUIRES(mMutex);
+    void finishVibration(uint64_t generation,
+                         const std::shared_ptr<IVibratorCallback>& callback);
+    bool waitForDuration(uint64_t generation, int32_t durationMs);
+    static void notifyCallbacks(const std::shared_ptr<IVibratorCallback>& callback,
+                                const std::shared_ptr<IVibratorCallback>& globalCallback);
+    static void notifyCallbacksAsync(std::shared_ptr<IVibratorCallback> callback,
+                                     std::shared_ptr<IVibratorCallback> globalCallback);
 
     int32_t getEffectDurationMs(Effect effect) const;
     int32_t getPrimitiveDurationMs(CompositePrimitive primitive) const;
