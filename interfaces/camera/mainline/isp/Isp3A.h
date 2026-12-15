@@ -23,8 +23,8 @@ namespace aidl::android::hardware::camera::mainline {
 // (sensors apply them a frame or two late) before it measures again.
 class Isp3A {
   public:
-    // Mean linear luminance AE aims for: 18% gray.
-    static constexpr double kTargetLuminance = 0.18;
+    // Mean linear luminance AE aims for, tuned slightly above 18% gray for indoor faces.
+    static constexpr double kTargetLuminance = 0.24;
     // Deviation AE tolerates before it changes anything (as a ratio).
     static constexpr double kTolerance = 1.15;
     // Frames AE skips after a change.

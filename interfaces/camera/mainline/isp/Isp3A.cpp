@@ -25,7 +25,7 @@ constexpr double kAeDamping = 0.7;
 // Largest correction per AE update.
 constexpr double kMaxAeStep = 4.0;
 // More clipped samples than this means overexposed, whatever the mean.
-constexpr double kMaxSaturated = 0.05;
+constexpr double kMaxSaturated = 0.12;
 
 }  // namespace
 
