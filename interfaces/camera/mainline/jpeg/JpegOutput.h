@@ -18,6 +18,7 @@ namespace aidl::android::hardware::camera::mainline {
 // Intermediate images and buffers, reused from capture to capture.
 struct JpegWorkspace {
     I420Image image;
+    I420Image rotated;
     I420Image thumbnail;
     std::vector<uint8_t> thumbnail_jpeg;
     std::vector<uint8_t> app1;

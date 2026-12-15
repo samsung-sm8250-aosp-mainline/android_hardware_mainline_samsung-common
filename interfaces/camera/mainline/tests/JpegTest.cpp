@@ -129,6 +129,8 @@ TEST(WriteJpegTest, BlobWithTrailerAndExif) {
     EXPECT_TRUE(Contains(buffer.data(), blob.blobSizeBytes, {'E', 'x', 'i', 'f', 0, 0}));
     EXPECT_TRUE(Contains(buffer.data(), blob.blobSizeBytes, {'M', 'a', 'k', 'e', 0}));
     EXPECT_TRUE(Contains(buffer.data() + 2, blob.blobSizeBytes - 2, {0xff, 0xd8}));
+    // Rotated 90 degrees: SOF0 dimensions should be swapped (240x320 -> 0x0140 height, 0x00f0 width).
+    EXPECT_TRUE(Contains(buffer.data(), blob.blobSizeBytes, {0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0x40, 0x00, 0xf0}));
 }
 
 TEST(WriteJpegTest, NoThumbnail) {
