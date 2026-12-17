@@ -15,6 +15,7 @@
 #include "isp/Isp3A.h"
 #include "isp/SoftIsp.h"
 #include "session/DeviceControls.h"
+#include "session/FocusControl.h"
 #include "session/PipelineController.h"
 #include "session/RequestSettings.h"
 #include "v4l2/VideoDevice.h"
@@ -53,12 +54,15 @@ class CaptureStream {
 
     // Size of the captured frames.
     Size size() const { return frame_size_; }
+    uint8_t af_state() const { return focus_control_.af_state(); }
+    uint8_t lens_state() const { return focus_control_.lens_state(); }
 
   private:
     std::unique_ptr<VideoDevice> device_;
     std::unique_ptr<PipelineController> pipeline_;
     ControlDevice* const sensor_;
     DeviceControls controls_;
+    FocusControl focus_control_;
     // For raw Bayer capture modes.
     SoftIsp isp_;
     Isp3A isp_3a_;

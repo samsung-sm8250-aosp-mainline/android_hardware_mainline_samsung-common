@@ -57,6 +57,8 @@ struct MediaPipeline {
     std::vector<Format> formats;
     // V4L2 flash sub-devices linked to the sensor (ancillary links).
     std::vector<std::string> flash_subdevs;
+    // V4L2 lens (VCM) sub-device linked to the sensor (ancillary link).
+    std::string lens_subdev;
 
     const Format* FindFormat(uint32_t fourcc) const;
 };

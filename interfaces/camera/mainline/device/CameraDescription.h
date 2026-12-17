@@ -44,6 +44,7 @@ class CameraDescription {
 
     bool internal() const { return candidate_.internal; }
     bool has_flash() const { return flash_levels_ > 0; }
+    bool has_focus() const { return candidate_.has_focus; }
     // The full field of view: ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE.
     Size active_array() const { return planner_.MaxSize(); }
     float max_zoom() const { return max_zoom_; }

@@ -32,6 +32,10 @@ struct RequestSettings {
     uint8_t precapture_trigger = 0;
     bool still_capture = false;
 
+    // Autofocus: ANDROID_CONTROL_AF_MODE, ANDROID_CONTROL_AF_TRIGGER.
+    uint8_t af_mode = 0;
+    uint8_t af_trigger = 0;
+
     // Field of view to output, in active array coordinates.
     Rect region;
     // What the result reports for it.

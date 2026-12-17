@@ -497,7 +497,9 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
 
     Metadata metadata = BuildResult(*request.settings, parsed, timestamp, pipeline_depth);
     metadata.SetU8(ANDROID_CONTROL_AE_STATE, flash.ae_state);
+    metadata.SetU8(ANDROID_CONTROL_AF_STATE, capture_.af_state());
     metadata.SetU8(ANDROID_FLASH_STATE, flash.flash_state);
+    metadata.SetU8(ANDROID_LENS_STATE, capture_.lens_state());
     SendResult(std::move(result), &metadata);
 }
 

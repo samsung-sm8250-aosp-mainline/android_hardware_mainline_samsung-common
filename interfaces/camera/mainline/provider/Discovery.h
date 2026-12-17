@@ -52,6 +52,8 @@ struct CameraCandidate {
     std::shared_ptr<const MediaPipeline> pipeline;
     // Flash LEDs, as OpenFlashLed() takes them; see AssignFlashLeds().
     std::vector<std::string> flash_leds;
+    // Linked VCM lens offers V4L2_CID_FOCUS_ABSOLUTE.
+    bool has_focus = false;
 };
 
 struct DiscoveryResult {

@@ -127,6 +127,28 @@ TEST(CameraDescriptionTest, Flash) {
                          .has_value());
 }
 
+TEST(CameraDescriptionTest, Autofocus) {
+    CameraCandidate fixed_cand = Webcam(true, Facing::kBack, 90);
+    auto fixed = CameraDescription::Create(fixed_cand);
+    ASSERT_NE(fixed, nullptr);
+    EXPECT_FALSE(fixed->has_focus());
+    EXPECT_EQ(fixed->characteristics().GetFloat(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE), 0.0f);
+    EXPECT_EQ(U8s(fixed->characteristics(), ANDROID_CONTROL_AF_AVAILABLE_MODES),
+              std::vector<uint8_t>{ANDROID_CONTROL_AF_MODE_OFF});
+
+    CameraCandidate af_cand = Webcam(true, Facing::kBack, 90);
+    af_cand.has_focus = true;
+    auto af = CameraDescription::Create(af_cand);
+    ASSERT_NE(af, nullptr);
+    EXPECT_TRUE(af->has_focus());
+    EXPECT_GT(af->characteristics().GetFloat(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE).value_or(0.0f),
+              0.0f);
+    EXPECT_EQ(U8s(af->characteristics(), ANDROID_CONTROL_AF_AVAILABLE_MODES),
+              (std::vector<uint8_t>{ANDROID_CONTROL_AF_MODE_OFF, ANDROID_CONTROL_AF_MODE_AUTO,
+                                    ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+                                    ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO}));
+}
+
 TEST(CameraDescriptionTest, CharacteristicsKeysListEveryKey) {
     auto description = CameraDescription::Create(Webcam());
     ASSERT_NE(description, nullptr);

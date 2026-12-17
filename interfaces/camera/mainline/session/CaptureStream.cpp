@@ -57,6 +57,7 @@ CaptureStream::CaptureStream(std::unique_ptr<VideoDevice> device,
       sensor_(pipeline_ != nullptr ? pipeline_->sensor()
                                    : static_cast<ControlDevice*>(device_.get())),
       controls_(sensor_),
+      focus_control_(pipeline_ != nullptr ? pipeline_->lens() : nullptr),
       isp_(black_level),
       isp_3a_(sensor_) {}
 
@@ -105,6 +106,7 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
             return started.error();
         }
         if (raw_) isp_3a_.Start();
+        focus_control_.Start();
         LOG(INFO) << device_->Info().name << ": capturing " << FourccToString(mode_.fourcc) << " "
                   << frame_size_.width << "x" << frame_size_.height << " at "
                   << target.denominator / std::max(target.numerator, 1u) << " fps";
@@ -114,6 +116,7 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
     controls_.SetAeLock(settings.ae_lock);
     controls_.SetAwbLock(settings.awb_lock);
     isp_3a_.SetLocks(settings.ae_lock, settings.awb_lock);
+    focus_control_.Prepare(settings);
     return {};
 }
 
@@ -142,6 +145,7 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns) 
         const bool converted = raw_ ? isp_.Process(*format_, *frame, isp_3a_.params(), image)
                                     : ConvertToI420(*format_, *frame, image);
         if (raw_ && converted) isp_3a_.Update(isp_.stats());
+        if (converted) focus_control_.Update(FocusControl::MeasureSharpness(*image));
         int64_t timestamp = Now(CLOCK_BOOTTIME);
         if (frame->timestamp_ns > 0) {
             // V4L2 uses CLOCK_MONOTONIC, Android CLOCK_BOOTTIME.

@@ -26,6 +26,7 @@ class FakeMediaGraph {
         // Active formats per pad, as set.
         std::map<uint32_t, MbusFormat> formats;
         std::map<uint32_t, int32_t> controls;
+        std::map<uint32_t, ControlRange> control_ranges;
         int set_format_calls = 0;
     };
 

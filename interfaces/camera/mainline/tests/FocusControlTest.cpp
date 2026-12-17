@@ -1,0 +1,140 @@
+/*
+ * SPDX-FileCopyrightText: The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <linux/videodev2.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include <system/camera_metadata.h>
+
+#include "convert/Image.h"
+#include "session/FocusControl.h"
+
+namespace aidl::android::hardware::camera::mainline {
+namespace {
+
+class FakeLensControl : public ControlDevice {
+  public:
+    explicit FakeLensControl(ControlRange range) : range_(range), pos_(range.default_value) {}
+
+    bool HasControl(uint32_t id) override { return id == V4L2_CID_FOCUS_ABSOLUTE; }
+    std::optional<int32_t> GetControl(uint32_t id) override {
+        if (id != V4L2_CID_FOCUS_ABSOLUTE) return std::nullopt;
+        return pos_;
+    }
+    bool SetControl(uint32_t id, int32_t value) override {
+        if (id != V4L2_CID_FOCUS_ABSOLUTE) return false;
+        pos_ = std::clamp(value, range_.minimum, range_.maximum);
+        return true;
+    }
+    std::optional<ControlRange> GetControlRange(uint32_t id) override {
+        if (id != V4L2_CID_FOCUS_ABSOLUTE) return std::nullopt;
+        return range_;
+    }
+
+    int32_t pos() const { return pos_; }
+
+  private:
+    ControlRange range_;
+    int32_t pos_;
+};
+
+RequestSettings AfSettings(uint8_t mode, uint8_t trigger = ANDROID_CONTROL_AF_TRIGGER_IDLE) {
+    RequestSettings s;
+    s.af_mode = mode;
+    s.af_trigger = trigger;
+    return s;
+}
+
+TEST(FocusControlTest, NoLensStaysInactive) {
+    FocusControl af(nullptr);
+    af.Start();
+    af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+    af.Update(50.0);
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_INACTIVE);
+    EXPECT_EQ(af.lens_state(), ANDROID_LENS_STATE_STATIONARY);
+}
+
+TEST(FocusControlTest, ConvergesToSharpnessPeak) {
+    FakeLensControl lens({0, 4095, 1, 0});
+    FocusControl af(&lens);
+    af.Start();
+
+    constexpr int32_t kTrueFocus = 1850;
+    auto sharpness_at = [](int32_t pos, int32_t peak) {
+        const double dist = static_cast<double>(pos - peak) / 250.0;
+        return 1.0 + 40.0 * std::exp(-dist * dist);
+    };
+
+    for (int frame = 0; frame < 80; ++frame) {
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+        af.Update(sharpness_at(lens.pos(), kTrueFocus));
+        if (af.af_state() == ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED) break;
+    }
+
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED);
+    EXPECT_EQ(af.lens_state(), ANDROID_LENS_STATE_STATIONARY);
+    EXPECT_LE(std::abs(lens.pos() - kTrueFocus), 120);
+
+    // A sudden drop in sharpness should trigger a re-scan toward a new peak.
+    constexpr int32_t kNewFocus = 900;
+    for (int frame = 0; frame < FocusControl::kRescanCooldownFrames + 80; ++frame) {
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+        af.Update(sharpness_at(lens.pos(), kNewFocus));
+    }
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED);
+    EXPECT_LE(std::abs(lens.pos() - kNewFocus), 120);
+}
+
+TEST(FocusControlTest, AutoTriggerAndCancel) {
+    FakeLensControl lens({0, 1000, 1, 0});
+    FocusControl af(&lens);
+    af.Start();
+
+    af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_AUTO));
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_INACTIVE);
+
+    af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_AUTO, ANDROID_CONTROL_AF_TRIGGER_START));
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN);
+    EXPECT_EQ(af.lens_state(), ANDROID_LENS_STATE_MOVING);
+
+    for (int frame = 0; frame < 80; ++frame) {
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_AUTO));
+        const double dist = static_cast<double>(lens.pos() - 620) / 100.0;
+        af.Update(1.0 + 20.0 * std::exp(-dist * dist));
+        if (af.af_state() == ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED) break;
+    }
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED);
+    EXPECT_LE(std::abs(lens.pos() - 620), 60);
+
+    af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_AUTO, ANDROID_CONTROL_AF_TRIGGER_CANCEL));
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_INACTIVE);
+}
+
+TEST(FocusControlTest, MeasureSharpnessPrefersDetail) {
+    I420Image flat;
+    flat.Resize(64, 64);
+    std::fill_n(flat.y(), flat.y_stride() * 64, 128);
+
+    I420Image textured;
+    textured.Resize(64, 64);
+    for (int row = 0; row < 64; ++row) {
+        uint8_t* dst = textured.y() + row * textured.y_stride();
+        for (int col = 0; col < 64; ++col) {
+            dst[col] = (((row / 2) + (col / 2)) & 1) ? 200 : 60;
+        }
+    }
+
+    EXPECT_DOUBLE_EQ(FocusControl::MeasureSharpness(flat), 0.0);
+    EXPECT_GT(FocusControl::MeasureSharpness(textured), 0.5);
+}
+
+}  // namespace
+}  // namespace aidl::android::hardware::camera::mainline

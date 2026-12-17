@@ -47,6 +47,28 @@ RequestSettings ParseSettings(const Metadata& settings, const CameraDescription&
     parsed.still_capture = settings.GetU8(ANDROID_CONTROL_CAPTURE_INTENT) ==
                            ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE;
 
+    const uint8_t default_af = description.has_focus()
+                                       ? ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                                       : ANDROID_CONTROL_AF_MODE_OFF;
+    const uint8_t requested_af = settings.GetU8(ANDROID_CONTROL_AF_MODE).value_or(default_af);
+    if (!description.has_focus()) {
+        parsed.af_mode = ANDROID_CONTROL_AF_MODE_OFF;
+    } else {
+        switch (requested_af) {
+            case ANDROID_CONTROL_AF_MODE_OFF:
+            case ANDROID_CONTROL_AF_MODE_AUTO:
+            case ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE:
+            case ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO:
+                parsed.af_mode = requested_af;
+                break;
+            default:
+                parsed.af_mode = default_af;
+                break;
+        }
+    }
+    parsed.af_trigger = settings.GetU8(ANDROID_CONTROL_AF_TRIGGER)
+                                .value_or(ANDROID_CONTROL_AF_TRIGGER_IDLE);
+
     const auto pattern = settings.GetI32(ANDROID_SENSOR_TEST_PATTERN_MODE);
     parsed.black = pattern == ANDROID_SENSOR_TEST_PATTERN_MODE_SOLID_COLOR ||
                    pattern == ANDROID_SENSOR_TEST_PATTERN_MODE_BLACK;

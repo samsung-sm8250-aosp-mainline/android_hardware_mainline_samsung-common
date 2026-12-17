@@ -58,6 +58,11 @@ class FakeSubDevice : public SubDevice {
         it->second = value;
         return true;
     }
+    std::optional<ControlRange> GetControlRange(uint32_t id) override {
+        auto it = State().control_ranges.find(id);
+        if (it == State().control_ranges.end()) return std::nullopt;
+        return it->second;
+    }
 
     std::vector<uint32_t> EnumerateCodes(uint32_t pad) override { return State().codes[pad]; }
     std::vector<FrameSize> EnumerateSizes(uint32_t pad, uint32_t code) override {

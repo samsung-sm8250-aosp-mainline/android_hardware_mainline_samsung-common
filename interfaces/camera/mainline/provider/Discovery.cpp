@@ -321,6 +321,17 @@ std::vector<CameraCandidate> ProbeMediaDevice(const Properties& properties, Medi
         }
         candidate.formats = std::move(camera.formats);
         candidate.pipeline = camera.pipeline;
+        if (!pipeline.lens_subdev.empty()) {
+            auto lens = open.subdev(pipeline.lens_subdev);
+            if (lens.ok()) {
+                candidate.has_focus =
+                        (*lens)->GetControlRange(V4L2_CID_FOCUS_ABSOLUTE).has_value() ||
+                        (*lens)->HasControl(V4L2_CID_FOCUS_ABSOLUTE);
+            } else {
+                LOG(WARNING) << what << ": lens " << pipeline.lens_subdev << ": "
+                             << lens.error().message();
+            }
+        }
 
         ResolvePlacement(properties, sensor->get(), /*sensor=*/true, &candidate);
         candidate.prefer_rgb = candidate.properties.prefer_rgb.value_or(properties.prefer_rgb);
