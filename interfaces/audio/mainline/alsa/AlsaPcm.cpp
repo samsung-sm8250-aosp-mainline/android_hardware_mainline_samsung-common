@@ -596,6 +596,7 @@ PcmHandle OpenHostlessVoice(const std::string& name, snd_pcm_stream_t stream) {
         if (const int serr = snd_pcm_start(pcm.get()); serr < 0) {
             LOG(WARNING) << __func__ << ": snd_pcm_start(" << name
                          << ") failed: " << ErrorString(serr);
+            return nullptr;
         }
     }
     LOG(INFO) << __func__ << ": opened " << name << " (" << snd_pcm_stream_name(stream) << ", "

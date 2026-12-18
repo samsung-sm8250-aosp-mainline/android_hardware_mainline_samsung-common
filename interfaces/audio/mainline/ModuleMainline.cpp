@@ -234,10 +234,14 @@ struct ModuleMainline::VoiceSession {
 
     void UpdateEndpoints(const routing::Endpoint* new_rx, const routing::Endpoint* new_tx) {
         std::lock_guard<std::mutex> lock(mu_);
-        const bool route_changed = (new_rx != active_rx_) || (new_tx != active_tx_);
-        // Hostless voice drivers bind RX/TX back-end ports at PCM startup;
-        // close before switching UCM mixers so UpdatePcmLocked() rebinds the
-        // new port.
+        const auto builtin = [](const routing::Endpoint* ep) {
+            return ep && (ep->ucm_device == "Speaker" || ep->ucm_device == "Earpiece");
+        };
+        const bool same_output = builtin(active_rx_) && builtin(new_rx) &&
+                                 active_rx_->card == new_rx->card &&
+                                 !active_rx_->pcm_name.empty() &&
+                                 active_rx_->pcm_name == new_rx->pcm_name;
+        const bool route_changed = (new_rx != active_rx_ && !same_output) || new_tx != active_tx_;
         if (route_changed && (pcm_rx_ || pcm_tx_)) {
             StopPcmLocked();
         }
@@ -300,12 +304,13 @@ struct ModuleMainline::VoiceSession {
     }
 
     void UpdatePcmLocked() {
-        const bool want_pcm = (active_rx_ != nullptr || active_tx_ != nullptr ||
-                               mode_ == ::aidl::android::media::audio::common::AudioMode::IN_CALL);
+        const bool want_pcm = active_rx_ && active_tx_;
         if (want_pcm && !pcm_rx_ && !pcm_tx_) {
             const std::string hw = voice_pcm_.HwName();
             pcm_rx_ = alsa::OpenHostlessVoice(hw, SND_PCM_STREAM_PLAYBACK);
+            if (!pcm_rx_) return;
             pcm_tx_ = alsa::OpenHostlessVoice(hw, SND_PCM_STREAM_CAPTURE);
+            if (!pcm_tx_) StopPcmLocked();
         } else if (!want_pcm && (pcm_rx_ || pcm_tx_)) {
             StopPcmLocked();
         }
