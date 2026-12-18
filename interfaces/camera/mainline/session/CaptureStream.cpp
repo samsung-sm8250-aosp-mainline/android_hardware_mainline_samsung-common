@@ -51,7 +51,7 @@ bool SameInterval(const Fraction& a, const Fraction& b) {
 
 CaptureStream::CaptureStream(std::unique_ptr<VideoDevice> device,
                              std::unique_ptr<PipelineController> pipeline,
-                             std::optional<int> black_level)
+                             std::optional<int> black_level, std::optional<double> ae_target)
     : device_(std::move(device)),
       pipeline_(std::move(pipeline)),
       sensor_(pipeline_ != nullptr ? pipeline_->sensor()
@@ -59,7 +59,7 @@ CaptureStream::CaptureStream(std::unique_ptr<VideoDevice> device,
       controls_(sensor_),
       focus_control_(pipeline_ != nullptr ? pipeline_->lens() : nullptr),
       isp_(black_level),
-      isp_3a_(sensor_) {}
+      isp_3a_(sensor_, ae_target.value_or(Isp3A::kTargetLuminance)) {}
 
 CaptureStream::~CaptureStream() {
     Stop();

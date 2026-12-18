@@ -82,6 +82,8 @@ struct Properties {
         // Black level of a raw Bayer sensor, in its bit depth (e.g. 64 of
         // 1023 at 10 bit) for the software ISP.
         std::optional<int> black_level;
+        // Mean linear luminance for software AE, normalized to [0, 1].
+        std::optional<double> ae_target;
     };
 
     static Properties Load();

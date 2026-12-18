@@ -35,7 +35,8 @@ class Isp3A {
 
     // `sensor` gets the exposure / gain controls; may be null, then only
     // digital gain is used.
-    explicit Isp3A(ControlDevice* sensor) : sensor_(sensor) {}
+    explicit Isp3A(ControlDevice* sensor, double target_luminance = kTargetLuminance)
+        : sensor_(sensor), target_luminance_(target_luminance) {}
 
     // When streaming starts: reads the sensor's current exposure and gain,
     // and their ranges.
@@ -53,6 +54,7 @@ class Isp3A {
     void Expose(double ratio);
 
     ControlDevice* const sensor_;
+    const double target_luminance_;
     IspParams params_;
     bool ae_lock_ = false;
     bool awb_lock_ = false;

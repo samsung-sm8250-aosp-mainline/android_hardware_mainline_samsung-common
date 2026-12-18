@@ -30,6 +30,17 @@ TEST_F(DevicePropertiesTest, NothingSet) {
     EXPECT_FALSE(props.internal.has_value());
 }
 
+TEST_F(DevicePropertiesTest, AeTargetPercent) {
+    auto& value = values_["vendor.camera.device.sensor.ae_target_percent"];
+    for (const char* invalid : {"", "0", "101", "bad"}) {
+        value = invalid;
+        EXPECT_FALSE(Load({"sensor"}).ae_target.has_value());
+    }
+    value = "20";
+    EXPECT_EQ(Load({"sensor"}).ae_target, 0.20);
+    EXPECT_FALSE(Load({"other"}).ae_target.has_value());
+}
+
 TEST_F(DevicePropertiesTest, AnySelectorMatches) {
     values_["vendor.camera.device.usb:046d:082d.internal"] = "true";
     values_["vendor.camera.device.video0.enabled"] = "0";

@@ -201,6 +201,15 @@ class Isp3ATest : public ::testing::Test {
     Isp3A isp_3a_{&sensor_};
 };
 
+TEST_F(Isp3ATest, LowerTargetReducesExposure) {
+    Isp3A controller(&sensor_, 0.20);
+    controller.Start();
+    controller.Update(Stats(0.20));
+    EXPECT_EQ(exposure(), 100);
+    controller.Update(Stats(0.24));
+    EXPECT_LT(exposure(), 100);
+}
+
 TEST_F(Isp3ATest, GrayWorld) {
     isp_3a_.SetLocks(/*ae=*/true, /*awb=*/false);
     isp_3a_.Update({.valid = true, .red = 0.1, .green = 0.2, .blue = 0.4});

@@ -285,7 +285,7 @@ correction. Statistics of every frame (mean per colour, clipped samples)
 drive:
 
 * auto white balance: gray world, smoothed;
-* auto exposure: towards 18% gray, with the sensor's `V4L2_CID_EXPOSURE`
+* auto exposure: towards the configured mean luminance, with the sensor's `V4L2_CID_EXPOSURE`
   first (within the current frame length, so the frame rate is kept), then
   `V4L2_CID_ANALOGUE_GAIN` (or `V4L2_CID_GAIN`, taking its minimum as 1x),
   then up to 4x digital gain. It waits two frames after each change for it
@@ -385,6 +385,7 @@ adb logcat -s MainlineCamera_Discovery
 | `rotation` | int  | `ANDROID_SENSOR_ORIENTATION` of an internal camera: clockwise rotation (0, 90, 180, 270) that makes the image upright on the display in its natural orientation. |
 | `prefer_rgb` | bool | Overrides the global `prefer_rgb`. |
 | `advertise_rgb` | bool | Overrides the global `advertise_rgb`. |
+| `ae_target_percent` | int | Mean linear luminance for software auto exposure, in percent (1–100, default 24). |
 | `black_level` | int | Black level of a raw Bayer sensor in its bit depth (e.g. `64` of 1023 at 10 bit), for the software ISP. |
 | `flash_led` | string | The camera's flash LEDs: comma separated LED class device names (`white:flash,yellow:flash`), or `none`. Setting it on any camera turns off the automatic assignment. |
 
