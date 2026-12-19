@@ -116,6 +116,7 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
     controls_.SetAeLock(settings.ae_lock);
     controls_.SetAwbLock(settings.awb_lock);
     isp_3a_.SetLocks(settings.ae_lock, settings.awb_lock);
+    isp_3a_.SetAeCompensation(settings.ae_compensation);
     focus_control_.Prepare(settings);
     return {};
 }

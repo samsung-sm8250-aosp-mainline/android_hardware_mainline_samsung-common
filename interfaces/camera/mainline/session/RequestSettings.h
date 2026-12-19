@@ -20,6 +20,7 @@ struct RequestSettings {
     // AE target fps range, validated against the available ranges.
     std::array<int32_t, 2> fps_range = {0, 0};
     bool ae_lock = false;
+    int32_t ae_compensation = 0;
     bool awb_lock = false;
     // BLACK or SOLID_COLOR test pattern: output black frames.
     bool black = false;

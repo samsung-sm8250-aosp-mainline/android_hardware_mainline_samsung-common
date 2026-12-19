@@ -42,6 +42,7 @@ class Isp3A {
     // and their ranges.
     void Start();
     void SetLocks(bool ae, bool awb);
+    void SetAeCompensation(int32_t steps);
 
     // Feeds the statistics of a frame.
     void Update(const IspStats& stats);
@@ -55,6 +56,7 @@ class Isp3A {
 
     ControlDevice* const sensor_;
     const double target_luminance_;
+    double compensation_ = 1.0;
     IspParams params_;
     bool ae_lock_ = false;
     bool awb_lock_ = false;

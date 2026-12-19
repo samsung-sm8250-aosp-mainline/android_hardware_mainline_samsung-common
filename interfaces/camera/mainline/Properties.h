@@ -85,6 +85,10 @@ struct Properties {
         // Mean linear luminance for software AE, normalized to [0, 1].
         std::optional<double> ae_target;
         std::optional<int> order;
+        std::optional<double> focal_length_mm;
+        std::optional<double> aperture;
+        std::optional<double> physical_width_mm;
+        std::optional<double> physical_height_mm;
     };
 
     static Properties Load();

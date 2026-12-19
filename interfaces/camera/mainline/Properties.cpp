@@ -8,6 +8,8 @@
 #include "Properties.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <sstream>
 
 #include <android-base/logging.h>
@@ -59,6 +61,15 @@ std::optional<int> ParseOrder(const std::string& value) {
     int order;
     if (!::android::base::ParseInt(value, &order, 0, 1000)) return std::nullopt;
     return order;
+}
+
+std::optional<double> ParsePositiveDouble(const std::string& value) {
+    char* end = nullptr;
+    const double parsed = std::strtod(value.c_str(), &end);
+    if (end == value.c_str() || *end != '\0' || !std::isfinite(parsed) || parsed <= 0.0 ||
+        parsed > 100.0)
+        return std::nullopt;
+    return parsed;
 }
 
 std::optional<int> ParseBlackLevel(const std::string& value) {
@@ -149,6 +160,11 @@ Properties::DeviceProperties Properties::LoadDeviceProperties(
         Merge(&merged.ae_target, prefix, "ae_target_percent", get, ParseAeTarget);
         Merge(&merged.black_level, prefix, "black_level", get, ParseBlackLevel);
         Merge(&merged.order, prefix, "order", get, ParseOrder);
+        Merge(&merged.focal_length_mm, prefix, "focal_length_mm", get, ParsePositiveDouble);
+        Merge(&merged.aperture, prefix, "aperture", get, ParsePositiveDouble);
+        Merge(&merged.physical_width_mm, prefix, "physical_width_mm", get, ParsePositiveDouble);
+        Merge(&merged.physical_height_mm, prefix, "physical_height_mm", get,
+              ParsePositiveDouble);
     }
     if (merged.ae_target) {
         LOG(INFO) << "AE target for " << selectors.front() << " = " << *merged.ae_target;

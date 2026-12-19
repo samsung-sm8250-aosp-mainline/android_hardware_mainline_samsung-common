@@ -62,6 +62,10 @@ void Isp3A::SetLocks(bool ae, bool awb) {
     awb_lock_ = awb;
 }
 
+void Isp3A::SetAeCompensation(int32_t steps) {
+    compensation_ = std::pow(2.0, steps * 0.5);
+}
+
 void Isp3A::Update(const IspStats& stats) {
     if (!stats.valid) return;
 
@@ -87,7 +91,7 @@ void Isp3A::Update(const IspStats& stats) {
     const double luminance = (0.299 * stats.red * params_.red_gain + 0.587 * stats.green +
                               0.114 * stats.blue * params_.blue_gain) *
                              params_.digital_gain;
-    double ratio = target_luminance_ / std::max(luminance, kTiny);
+    double ratio = std::min(target_luminance_ * compensation_, 1.0) / std::max(luminance, kTiny);
     if (stats.saturated > kMaxSaturated) ratio = std::min(ratio, 0.7);
     if (ratio < kTolerance && ratio > 1.0 / kTolerance) return;
     ratio = std::clamp(std::pow(ratio, kAeDamping), 1.0 / kMaxAeStep, kMaxAeStep);

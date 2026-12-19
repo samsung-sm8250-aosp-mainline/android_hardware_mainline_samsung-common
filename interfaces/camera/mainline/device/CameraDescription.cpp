@@ -145,12 +145,15 @@ void CameraDescription::BuildCharacteristics() {
     int32_t min_rate = INT32_MAX;
     for (const auto& range : fps_ranges_) min_rate = std::min(min_rate, range[0]);
 
-    const float physical_width = kNominalSensorWidthMm;
-    const float physical_height = kNominalSensorWidthMm * static_cast<float>(array.height) /
-                                  static_cast<float>(array.width);
-    focal_length_ =
+    const auto& props = candidate_.properties;
+    const float physical_width =
+            static_cast<float>(props.physical_width_mm.value_or(kNominalSensorWidthMm));
+    const float physical_height = static_cast<float>(props.physical_height_mm.value_or(
+            physical_width * static_cast<float>(array.height) / static_cast<float>(array.width)));
+    const float nominal_focal =
             physical_width / (2.0f * std::tan(kNominalHorizontalFovDegrees / 2.0f * M_PI / 180.0f));
-    aperture_ = kNominalAperture;
+    focal_length_ = static_cast<float>(props.focal_length_mm.value_or(nominal_focal));
+    aperture_ = static_cast<float>(props.aperture.value_or(kNominalAperture));
 
     Metadata& m = characteristics_;
 
@@ -174,7 +177,7 @@ void CameraDescription::BuildCharacteristics() {
         fps_ranges.push_back(range[1]);
     }
     m.Set(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, fps_ranges);
-    m.Set(ANDROID_CONTROL_AE_COMPENSATION_RANGE, std::vector<int32_t>{0, 0});
+    m.Set(ANDROID_CONTROL_AE_COMPENSATION_RANGE, std::vector<int32_t>{-4, 4});
     m.Set(ANDROID_CONTROL_AE_COMPENSATION_STEP, std::vector<camera_metadata_rational_t>{{1, 2}});
     m.SetU8(ANDROID_CONTROL_AE_LOCK_AVAILABLE, ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE);
     if (has_focus()) {
@@ -194,8 +197,9 @@ void CameraDescription::BuildCharacteristics() {
           std::vector<uint8_t>{ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF});
     m.Set(ANDROID_CONTROL_AWB_AVAILABLE_MODES, std::vector<uint8_t>{ANDROID_CONTROL_AWB_MODE_AUTO});
     m.SetU8(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE);
+    // Order is (AE, AWB, AF); only AF regions are honored.
     m.Set(ANDROID_CONTROL_MAX_REGIONS,
-          has_focus() ? std::vector<int32_t>{1, 1, 1} : std::vector<int32_t>{1, 0, 1});
+          has_focus() ? std::vector<int32_t>{0, 0, 1} : std::vector<int32_t>{0, 0, 0});
     m.Set(ANDROID_CONTROL_ZOOM_RATIO_RANGE, std::vector<float>{1.0f, max_zoom_});
 
     // android.edge, android.hotPixel, android.noiseReduction, android.shading

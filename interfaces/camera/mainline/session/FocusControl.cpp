@@ -188,8 +188,11 @@ void FocusControl::Prepare(const RequestSettings& settings) {
         }
     }
 
-    if (region_changed && state_ == State::kIdle && !trigger_locked_ &&
-        (ContinuousMode() || mode_ == ANDROID_CONTROL_AF_MODE_AUTO) && initial_scan_done_) {
+    const bool region_set = af_region_ != std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f};
+    if (region_changed && region_set && state_ == State::kIdle && !trigger_locked_ &&
+        (ContinuousMode() || mode_ == ANDROID_CONTROL_AF_MODE_AUTO)) {
+        // Touch-to-focus rescans even without a trigger or prior scan.
+        initial_scan_done_ = true;
         BeginScan(/*active=*/mode_ == ANDROID_CONTROL_AF_MODE_AUTO);
     }
 

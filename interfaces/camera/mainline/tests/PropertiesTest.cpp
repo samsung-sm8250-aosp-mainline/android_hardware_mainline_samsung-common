@@ -41,6 +41,20 @@ TEST_F(DevicePropertiesTest, AeTargetPercent) {
     EXPECT_FALSE(Load({"other"}).ae_target.has_value());
 }
 
+TEST_F(DevicePropertiesTest, Optics) {
+    values_["vendor.camera.device.sensor.focal_length_mm"] = "5.4";
+    values_["vendor.camera.device.sensor.aperture"] = "1.8";
+    values_["vendor.camera.device.sensor.physical_width_mm"] = "7.26";
+    values_["vendor.camera.device.sensor.physical_height_mm"] = "-5.44";
+    const auto props = Load({"sensor"});
+    EXPECT_EQ(props.focal_length_mm, 5.4);
+    EXPECT_EQ(props.aperture, 1.8);
+    EXPECT_EQ(props.physical_width_mm, 7.26);
+    EXPECT_FALSE(props.physical_height_mm.has_value());
+    values_["vendor.camera.device.sensor.focal_length_mm"] = "5.4mm";
+    EXPECT_FALSE(Load({"sensor"}).focal_length_mm.has_value());
+}
+
 TEST_F(DevicePropertiesTest, AnySelectorMatches) {
     values_["vendor.camera.device.usb:046d:082d.internal"] = "true";
     values_["vendor.camera.device.video0.enabled"] = "0";

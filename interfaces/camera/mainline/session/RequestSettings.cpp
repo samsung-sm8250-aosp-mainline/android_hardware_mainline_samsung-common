@@ -37,6 +37,8 @@ RequestSettings ParseSettings(const Metadata& settings, const CameraDescription&
         parsed.fps_range = DefaultFpsRange(description, /*fixed=*/false);
     }
 
+    parsed.ae_compensation = std::clamp(
+            settings.GetI32(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION).value_or(0), -4, 4);
     parsed.ae_lock = settings.GetU8(ANDROID_CONTROL_AE_LOCK) == ANDROID_CONTROL_AE_LOCK_ON;
     parsed.awb_lock = settings.GetU8(ANDROID_CONTROL_AWB_LOCK) == ANDROID_CONTROL_AWB_LOCK_ON;
 
@@ -158,6 +160,7 @@ Metadata BuildResult(const Metadata& settings, const RequestSettings& parsed, in
     result.SetI64(ANDROID_SENSOR_TIMESTAMP, timestamp_ns);
     result.SetU8(ANDROID_REQUEST_PIPELINE_DEPTH, pipeline_depth);
 
+    result.SetI32(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, parsed.ae_compensation);
     result.SetU8(ANDROID_CONTROL_AE_STATE, parsed.ae_lock ? ANDROID_CONTROL_AE_STATE_LOCKED
                                                           : ANDROID_CONTROL_AE_STATE_CONVERGED);
     result.SetU8(ANDROID_CONTROL_AWB_STATE, parsed.awb_lock ? ANDROID_CONTROL_AWB_STATE_LOCKED
