@@ -387,6 +387,7 @@ adb logcat -s MainlineCamera_Discovery
 | `advertise_rgb` | bool | Overrides the global `advertise_rgb`. |
 | `ae_target_percent` | int | Mean linear luminance for software auto exposure, in percent (1–100, default 24). |
 | `black_level` | int | Black level of a raw Bayer sensor in its bit depth (e.g. `64` of 1023 at 10 bit), for the software ISP. |
+| `order`    | int  | Camera ID sort key per facing, lower = lower ID (default 1000); set main camera lowest. |
 | `flash_led` | string | The camera's flash LEDs: comma separated LED class device names (`white:flash,yellow:flash`), or `none`. Setting it on any camera turns off the automatic assignment. |
 
 Example: `setprop vendor.camera.device.usb:046d:082d.internal true`

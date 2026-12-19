@@ -145,7 +145,7 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns) 
         const bool converted = raw_ ? isp_.Process(*format_, *frame, isp_3a_.params(), image)
                                     : ConvertToI420(*format_, *frame, image);
         if (raw_ && converted) isp_3a_.Update(isp_.stats());
-        if (converted) focus_control_.Update(FocusControl::MeasureSharpness(*image));
+        if (converted) focus_control_.Update(focus_control_.MeasureSharpnessInRegion(*image));
         int64_t timestamp = Now(CLOCK_BOOTTIME);
         if (frame->timestamp_ns > 0) {
             // V4L2 uses CLOCK_MONOTONIC, Android CLOCK_BOOTTIME.

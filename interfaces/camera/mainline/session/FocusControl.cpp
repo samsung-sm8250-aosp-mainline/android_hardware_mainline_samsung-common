@@ -147,6 +147,8 @@ void FocusControl::LockResult() {
 
 void FocusControl::FinishScan() {
     focused_ = best_score_ > min_score_ * kPeakRatio || min_score_ <= 0.0;
+    LOG(INFO) << "AF: scan done focused=" << focused_ << " best_pos=" << best_pos_
+              << " best=" << best_score_ << " min=" << min_score_;
     locked_sharpness_ = std::max(best_score_, 0.0);
     if (best_pos_ != position_) {
         MoveTo(best_pos_);
@@ -167,6 +169,8 @@ void FocusControl::Prepare(const RequestSettings& settings) {
 
     const uint8_t prev_mode = mode_;
     mode_ = settings.af_mode;
+    const bool region_changed = settings.af_region != af_region_;
+    af_region_ = settings.af_region;
     if (mode_ == ANDROID_CONTROL_AF_MODE_OFF) {
         state_ = State::kIdle;
         trigger_locked_ = false;
@@ -182,6 +186,11 @@ void FocusControl::Prepare(const RequestSettings& settings) {
             af_state_ = ANDROID_CONTROL_AF_STATE_INACTIVE;
             lens_state_ = ANDROID_LENS_STATE_STATIONARY;
         }
+    }
+
+    if (region_changed && state_ == State::kIdle && !trigger_locked_ &&
+        (ContinuousMode() || mode_ == ANDROID_CONTROL_AF_MODE_AUTO) && initial_scan_done_) {
+        BeginScan(/*active=*/mode_ == ANDROID_CONTROL_AF_MODE_AUTO);
     }
 
     if (ContinuousMode() && !initial_scan_done_ && state_ == State::kIdle && !trigger_locked_) {
@@ -277,16 +286,28 @@ void FocusControl::Update(double sharpness) {
 }
 
 double FocusControl::MeasureSharpness(const I420Image& image) {
+    return MeasureSharpnessWindow(image, 0.25f, 0.25f, 0.75f, 0.75f);
+}
+
+double FocusControl::MeasureSharpnessInRegion(const I420Image& image) const {
+    if (af_region_[2] <= af_region_[0] || af_region_[3] <= af_region_[1])
+        return MeasureSharpness(image);
+    return MeasureSharpnessWindow(image, af_region_[0], af_region_[1], af_region_[2],
+                                  af_region_[3]);
+}
+
+double FocusControl::MeasureSharpnessWindow(const I420Image& image, float fx0, float fy0,
+                                            float fx1, float fy1) {
     const int width = image.width();
     const int height = image.height();
     const uint8_t* y = image.y();
     if (y == nullptr || width < 4 || height < 4) return 0.0;
 
     const int stride = image.y_stride();
-    const int x0 = width >= 16 ? width / 4 : 0;
-    const int x1 = width >= 16 ? (width * 3) / 4 : width - 2;
-    const int y0 = height >= 16 ? height / 4 : 0;
-    const int y1 = height >= 16 ? (height * 3) / 4 : height - 2;
+    const int x0 = std::clamp(static_cast<int>(fx0 * width), 0, width - 3);
+    const int x1 = std::clamp(static_cast<int>(fx1 * width), x0 + 2, width - 2);
+    const int y0 = std::clamp(static_cast<int>(fy0 * height), 0, height - 3);
+    const int y1 = std::clamp(static_cast<int>(fy1 * height), y0 + 2, height - 2);
     const int step = width >= 640 ? 4 : 2;
 
     double grad_sum = 0.0;

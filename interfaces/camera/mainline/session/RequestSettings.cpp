@@ -68,6 +68,21 @@ RequestSettings ParseSettings(const Metadata& settings, const CameraDescription&
     }
     parsed.af_trigger = settings.GetU8(ANDROID_CONTROL_AF_TRIGGER)
                                 .value_or(ANDROID_CONTROL_AF_TRIGGER_IDLE);
+    {
+        const Size array = description.active_array();
+        const auto regions = settings.GetI32s(ANDROID_CONTROL_AF_REGIONS);
+        // Region: x, y, width, height, weight; zero = none.
+        if (regions.size() >= 5 && regions[2] > 0 && regions[3] > 0 && regions[4] > 0 &&
+            array.width > 0 && array.height > 0) {
+            parsed.af_region = {
+                    std::clamp(static_cast<float>(regions[0]) / array.width, 0.0f, 1.0f),
+                    std::clamp(static_cast<float>(regions[1]) / array.height, 0.0f, 1.0f),
+                    std::clamp(static_cast<float>(regions[0] + regions[2]) / array.width, 0.0f,
+                               1.0f),
+                    std::clamp(static_cast<float>(regions[1] + regions[3]) / array.height, 0.0f,
+                               1.0f)};
+        }
+    }
 
     const auto pattern = settings.GetI32(ANDROID_SENSOR_TEST_PATTERN_MODE);
     parsed.black = pattern == ANDROID_SENSOR_TEST_PATTERN_MODE_SOLID_COLOR ||

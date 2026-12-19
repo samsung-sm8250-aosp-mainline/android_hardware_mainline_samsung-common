@@ -35,6 +35,8 @@ struct RequestSettings {
     // Autofocus: ANDROID_CONTROL_AF_MODE, ANDROID_CONTROL_AF_TRIGGER.
     uint8_t af_mode = 0;
     uint8_t af_trigger = 0;
+    // AF region fractions (x0,y0,x1,y1); empty = center.
+    std::array<float, 4> af_region = {0.0f, 0.0f, 0.0f, 0.0f};
 
     // Field of view to output, in active array coordinates.
     Rect region;

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -42,11 +43,14 @@ class FocusControl {
 
     // Normalized gradient energy in the central 50% of the Y plane.
     static double MeasureSharpness(const I420Image& image);
+    double MeasureSharpnessInRegion(const I420Image& image) const;
 
   private:
     enum class State { kIdle, kCoarse, kFine, kSettling };
 
     bool ContinuousMode() const;
+    static double MeasureSharpnessWindow(const I420Image& image, float x0, float y0, float x1,
+                                         float y1);
     int32_t Quantize(int32_t value) const;
     std::vector<int32_t> BuildSweep(int32_t lo, int32_t hi, int steps) const;
     void BeginScan(bool active);
@@ -61,6 +65,7 @@ class FocusControl {
 
     State state_ = State::kIdle;
     uint8_t mode_ = 0;
+    std::array<float, 4> af_region_ = {0.0f, 0.0f, 0.0f, 0.0f};
     uint8_t af_state_ = 0;
     uint8_t lens_state_ = 0;
     bool active_scan_ = false;

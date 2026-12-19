@@ -84,6 +84,7 @@ struct Properties {
         std::optional<int> black_level;
         // Mean linear luminance for software AE, normalized to [0, 1].
         std::optional<double> ae_target;
+        std::optional<int> order;
     };
 
     static Properties Load();

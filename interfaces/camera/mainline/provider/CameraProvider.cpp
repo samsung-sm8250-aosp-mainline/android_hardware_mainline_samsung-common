@@ -101,6 +101,9 @@ bool CameraProvider::Rescan() {
                   [](const CameraCandidate& a, const CameraCandidate& b) {
                       if (a.internal != b.internal) return a.internal;
                       if (a.internal && a.facing != b.facing) return a.facing == Facing::kBack;
+                      const int a_order = a.properties.order.value_or(1000);
+                      const int b_order = b.properties.order.value_or(1000);
+                      if (a_order != b_order) return a_order < b_order;
                       return a.key < b.key;
                   });
         for (auto& candidate : added) {

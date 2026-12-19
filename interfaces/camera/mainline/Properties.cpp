@@ -55,6 +55,12 @@ std::optional<double> ParseAeTarget(const std::string& value) {
     return percent / 100.0;
 }
 
+std::optional<int> ParseOrder(const std::string& value) {
+    int order;
+    if (!::android::base::ParseInt(value, &order, 0, 1000)) return std::nullopt;
+    return order;
+}
+
 std::optional<int> ParseBlackLevel(const std::string& value) {
     int level;
     if (!::android::base::ParseInt(value, &level, 0, 65535)) return std::nullopt;
@@ -142,6 +148,7 @@ Properties::DeviceProperties Properties::LoadDeviceProperties(
         Merge(&merged.flash_led, prefix, "flash_led", get, ParseLedNames);
         Merge(&merged.ae_target, prefix, "ae_target_percent", get, ParseAeTarget);
         Merge(&merged.black_level, prefix, "black_level", get, ParseBlackLevel);
+        Merge(&merged.order, prefix, "order", get, ParseOrder);
     }
     if (merged.ae_target) {
         LOG(INFO) << "AE target for " << selectors.front() << " = " << *merged.ae_target;

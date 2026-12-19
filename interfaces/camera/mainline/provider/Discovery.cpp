@@ -381,7 +381,11 @@ void AssignFlashLeds(std::vector<CameraCandidate>* cameras,
     CameraCandidate* back = nullptr;
     for (auto& camera : *cameras) {
         if (!camera.internal || camera.facing != Facing::kBack) continue;
-        if (back == nullptr || camera.key < back->key) back = &camera;
+        if (back == nullptr ||
+            camera.properties.order.value_or(1000) < back->properties.order.value_or(1000) ||
+            (camera.properties.order.value_or(1000) == back->properties.order.value_or(1000) &&
+             camera.key < back->key))
+            back = &camera;
     }
     if (back == nullptr) {
         LOG(DEBUG) << "no internal back camera for flash LED(s) "

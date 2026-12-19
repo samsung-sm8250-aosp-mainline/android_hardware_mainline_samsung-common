@@ -62,8 +62,11 @@ const std::vector<int32_t> kRequestKeys = {
         ANDROID_CONTROL_AE_MODE,
         ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER,
         ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+        ANDROID_CONTROL_AE_REGIONS,
         ANDROID_CONTROL_AF_MODE,
+        ANDROID_CONTROL_AF_REGIONS,
         ANDROID_CONTROL_AF_TRIGGER,
+        ANDROID_CONTROL_AWB_REGIONS,
         ANDROID_CONTROL_AWB_LOCK,
         ANDROID_CONTROL_AWB_MODE,
         ANDROID_CONTROL_CAPTURE_INTENT,
@@ -191,7 +194,8 @@ void CameraDescription::BuildCharacteristics() {
           std::vector<uint8_t>{ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF});
     m.Set(ANDROID_CONTROL_AWB_AVAILABLE_MODES, std::vector<uint8_t>{ANDROID_CONTROL_AWB_MODE_AUTO});
     m.SetU8(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE);
-    m.Set(ANDROID_CONTROL_MAX_REGIONS, std::vector<int32_t>{0, 0, 0});
+    m.Set(ANDROID_CONTROL_MAX_REGIONS,
+          has_focus() ? std::vector<int32_t>{1, 1, 1} : std::vector<int32_t>{1, 0, 1});
     m.Set(ANDROID_CONTROL_ZOOM_RATIO_RANGE, std::vector<float>{1.0f, max_zoom_});
 
     // android.edge, android.hotPixel, android.noiseReduction, android.shading
