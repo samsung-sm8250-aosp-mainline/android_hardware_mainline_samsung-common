@@ -19,7 +19,10 @@ namespace aidl::android::hardware::camera::mainline {
 namespace {
 
 // Share of the way to the target taken per update.
-constexpr double kAwbSpeed = 0.3;
+constexpr double kAwbSpeed = 0.15;
+// Gain ratio range of real illuminants, tungsten to shade.
+constexpr double kMinGainRatio = 0.3;
+constexpr double kMaxGainRatio = 3.0;
 // Exponent applied to the AE correction, < 1 to approach smoothly.
 constexpr double kAeDamping = 0.7;
 // Largest correction per AE update.
@@ -70,15 +73,32 @@ void Isp3A::Update(const IspStats& stats) {
     if (!stats.valid) return;
 
     constexpr double kTiny = 1e-4;
-    if (!awb_lock_ && stats.red > kTiny && stats.blue > kTiny && stats.green > kTiny) {
-        const double red =
-                std::clamp(stats.green / stats.red, kMinWhiteBalanceGain, kMaxWhiteBalanceGain);
-        const double blue =
-                std::clamp(stats.green / stats.blue, kMinWhiteBalanceGain, kMaxWhiteBalanceGain);
-        // The first estimate is taken as it is.
-        const double speed = awb_started_ ? kAwbSpeed : 1.0;
-        params_.red_gain += (red - params_.red_gain) * speed;
-        params_.blue_gain += (blue - params_.blue_gain) * speed;
+    const bool filtered =
+            stats.awb_red > kTiny && stats.awb_blue > kTiny && stats.awb_green > kTiny;
+    const double mean_red = filtered ? stats.awb_red : stats.red;
+    const double mean_green = filtered ? stats.awb_green : stats.green;
+    const double mean_blue = filtered ? stats.awb_blue : stats.blue;
+    if (!awb_lock_ && stats.saturated <= 0.2 && mean_red > kTiny && mean_blue > kTiny &&
+        mean_green > kTiny) {
+        double red = std::clamp(mean_green / mean_red, kMinWhiteBalanceGain, kMaxWhiteBalanceGain);
+        double blue =
+                std::clamp(mean_green / mean_blue, kMinWhiteBalanceGain, kMaxWhiteBalanceGain);
+        // Keep the estimate on the illuminant locus, preserving the product.
+        if (red / blue > kMaxGainRatio) {
+            red = std::sqrt(kMaxGainRatio * red * blue);
+            blue = red / kMaxGainRatio;
+        } else if (red / blue < kMinGainRatio) {
+            red = std::sqrt(kMinGainRatio * red * blue);
+            blue = red / kMinGainRatio;
+        }
+        const bool settled = awb_started_ && std::abs(red / params_.red_gain - 1.0) < 0.015 &&
+                             std::abs(blue / params_.blue_gain - 1.0) < 0.015;
+        if (!settled) {
+            // The first estimate is taken as it is.
+            const double speed = awb_started_ ? kAwbSpeed : 1.0;
+            params_.red_gain += (red - params_.red_gain) * speed;
+            params_.blue_gain += (blue - params_.blue_gain) * speed;
+        }
         awb_started_ = true;
     }
 
@@ -87,11 +107,16 @@ void Isp3A::Update(const IspStats& stats) {
         --settle_frames_;
         return;
     }
-    // Luminance (BT.601 weights) after white balance and digital gain.
+    // Luminance (BT.601 weights) after white balance and digital gain,
+    // metered towards the center of the frame.
     const double luminance = (0.299 * stats.red * params_.red_gain + 0.587 * stats.green +
                               0.114 * stats.blue * params_.blue_gain) *
-                             params_.digital_gain;
+                             params_.digital_gain * stats.metering_weight;
     double ratio = std::min(target_luminance_ * compensation_, 1.0) / std::max(luminance, kTiny);
+    if (stats.highlight > 0.0) {
+        const double cap = 0.98 * compensation_ / (stats.highlight * params_.digital_gain);
+        ratio = std::min(ratio, std::max(cap, 0.7));
+    }
     if (stats.saturated > kMaxSaturated) ratio = std::min(ratio, 0.7);
     if (ratio < kTolerance && ratio > 1.0 / kTolerance) return;
     ratio = std::clamp(std::pow(ratio, kAeDamping), 1.0 / kMaxAeStep, kMaxAeStep);

@@ -170,6 +170,32 @@ TEST_F(SoftIspTest, ShortFrame) {
     EXPECT_FALSE(isp_.Process(format, frame, {}, &image_));
 }
 
+TEST_F(SoftIspTest, StatsBlocks) {
+    Run(128, 128, 128);
+    EXPECT_NEAR(isp_.stats().metering_weight, 1.0, 0.01);
+    EXPECT_NEAR(isp_.stats().highlight, 0.4686, 0.02);
+    EXPECT_NEAR(isp_.stats().awb_red, 0.4686, 0.001);
+}
+
+TEST(SoftIspBlackLevelTest, Applied) {
+    const BayerFormat bayer = *GetBayerFormat(V4L2_PIX_FMT_SGRBG8);
+    constexpr int kWidth = 64;
+    constexpr int kHeight = 48;
+    auto data = Mosaic(bayer, kWidth, kHeight, 128, 128, 128);
+    CaptureFormat format;
+    format.fourcc = V4L2_PIX_FMT_SGRBG8;
+    format.width = kWidth;
+    format.height = kHeight;
+    format.planes = {{kWidth, kWidth * kHeight}};
+    CapturedFrame frame;
+    frame.planes = {{data.data(), data.size()}};
+    SoftIsp isp(128);
+    I420Image image;
+    ASSERT_TRUE(isp.Process(format, frame, {}, &image));
+    EXPECT_NEAR(isp.stats().red, 0.0, 0.001);
+    EXPECT_LT(image.y()[0], 32);
+}
+
 IspStats Stats(double luminance, double saturated = 0.0) {
     return {.valid = true,
             .red = luminance,
@@ -213,8 +239,9 @@ TEST_F(Isp3ATest, LowerTargetReducesExposure) {
 TEST_F(Isp3ATest, GrayWorld) {
     isp_3a_.SetLocks(/*ae=*/true, /*awb=*/false);
     isp_3a_.Update({.valid = true, .red = 0.1, .green = 0.2, .blue = 0.4});
-    EXPECT_DOUBLE_EQ(isp_3a_.params().red_gain, 2.0);
-    EXPECT_DOUBLE_EQ(isp_3a_.params().blue_gain, 0.5);
+    // Gray world would give 2.0 / 0.5; the locus clamp caps the ratio at 3.
+    EXPECT_NEAR(isp_3a_.params().red_gain, 1.732, 0.001);
+    EXPECT_NEAR(isp_3a_.params().blue_gain, 0.577, 0.001);
     // Then gradually.
     isp_3a_.Update({.valid = true, .red = 0.2, .green = 0.2, .blue = 0.2});
     EXPECT_GT(isp_3a_.params().red_gain, 1.0);
@@ -259,6 +286,20 @@ TEST_F(Isp3ATest, Locked) {
     isp_3a_.Update({.valid = true, .red = 0.01, .green = 0.02, .blue = 0.04});
     EXPECT_EQ(exposure(), 100);
     EXPECT_EQ(isp_3a_.params().red_gain, 1.0);
+}
+
+TEST_F(Isp3ATest, HighlightProtection) {
+    IspStats stats = Stats(Isp3A::kTargetLuminance / 4);
+    stats.highlight = 0.99;
+    Step(stats);
+    EXPECT_EQ(exposure(), 100);
+}
+
+TEST_F(Isp3ATest, CenterMetering) {
+    IspStats stats = Stats(Isp3A::kTargetLuminance);
+    stats.metering_weight = 2.0;
+    Step(stats);
+    EXPECT_LT(exposure(), 100);
 }
 
 TEST(Isp3AWithoutSensorTest, DigitalGainOnly) {

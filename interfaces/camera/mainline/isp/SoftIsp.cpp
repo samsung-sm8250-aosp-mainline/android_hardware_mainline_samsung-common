@@ -21,6 +21,11 @@ namespace {
 constexpr uint32_t kStatsStep = 4;
 // Samples at or above this fraction of the white level count as clipped.
 constexpr double kClipped = 0.95;
+// Block luminance histogram bins for the highlight percentile.
+constexpr int kHistogramBins = 64;
+// Blocks outside this linear range do not vote for white balance.
+constexpr double kAwbMin = 0.01;
+constexpr double kAwbMax = 0.90;
 
 double SrgbGamma(double linear) {
     return linear <= 0.0031308 ? 12.92 * linear : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
@@ -88,12 +93,20 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
     const int white = (1 << bayer->bits) - 1;
     const int black = std::clamp(black_level_.value_or(16 << (bayer->bits - 8)), 0, white - 1);
     const int clipped = static_cast<int>(white * kClipped);
+    const double range = white - black;
 
     row_.resize(width);
     mosaic_.resize(static_cast<size_t>(width) * height);
     double sums[4] = {};
+    double awb_sums[4] = {};
     uint64_t samples = 0;
     uint64_t clipped_samples = 0;
+    uint64_t blocks = 0;
+    uint64_t awb_blocks = 0;
+    uint64_t histogram[kHistogramBins] = {};
+    double block_sum = 0.0;
+    double weighted_sum = 0.0;
+    double weight_total = 0.0;
     for (uint32_t y = 0; y < height; ++y) {
         UnpackBayerRow(*bayer, frame.planes[0].data + static_cast<size_t>(y) * stride, width,
                        row_.data());
@@ -114,10 +127,40 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
                 ++samples;
             }
         }
+        if (y % 2 == 0) {
+            stats_row_ = row_;
+            continue;
+        }
+        for (uint32_t x = 0; x < width; x += 2 * kStatsStep) {
+            const int values[4] = {stats_row_[x], stats_row_[x + 1], row_[x], row_[x + 1]};
+            const BayerColor colors[4] = {bayer->ColorAt(x, y - 1), bayer->ColorAt(x + 1, y - 1),
+                                          bayer->ColorAt(x, y), bayer->ColorAt(x + 1, y)};
+            double linear[4];
+            double luminance = 0.0;
+            bool awb = true;
+            for (int i = 0; i < 4; ++i) {
+                linear[i] = std::max(values[i] - black, 0) / range;
+                luminance += linear[i] / 4.0;
+                awb = awb && linear[i] >= kAwbMin && linear[i] <= kAwbMax;
+            }
+            ++blocks;
+            block_sum += luminance;
+            const double cx = std::abs(static_cast<double>(x + 1) - width / 2.0) / (width / 2.0);
+            const double cy = std::abs(static_cast<double>(y) - height / 2.0) / (height / 2.0);
+            const double weight = 1.0 + 2.0 * (1.0 - cx * cx) * (1.0 - cy * cy);
+            weighted_sum += weight * luminance;
+            weight_total += weight;
+            histogram[std::min(static_cast<int>(luminance * kHistogramBins), kHistogramBins - 1)]++;
+            if (awb) {
+                ++awb_blocks;
+                for (int i = 0; i < 4; ++i) {
+                    awb_sums[static_cast<int>(colors[i])] += std::max(values[i] - black, 0);
+                }
+            }
+        }
     }
     if (samples > 0) {
         // A quarter of the samples are red, a quarter blue, half green.
-        const double range = white - black;
         const double quarter = samples / 4.0;
         stats_.valid = true;
         stats_.red = sums[static_cast<int>(BayerColor::kRed)] / quarter / range;
@@ -126,6 +169,26 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
                         sums[static_cast<int>(BayerColor::kGreenBlue)]) /
                        (2 * quarter) / range;
         stats_.saturated = static_cast<double>(clipped_samples) / samples;
+    }
+
+    if (blocks > 0 && block_sum > 0.0) {
+        stats_.metering_weight =
+                std::clamp((weighted_sum / weight_total) / (block_sum / blocks), 0.6, 1.7);
+        uint64_t above = 0;
+        for (int bin = kHistogramBins - 1; bin >= 0; --bin) {
+            above += histogram[bin];
+            if (above * 100 >= blocks * 3) {
+                stats_.highlight = (bin + 1.0) / kHistogramBins;
+                break;
+            }
+        }
+    }
+    if (awb_blocks >= 16 && awb_blocks * 100 >= blocks) {
+        stats_.awb_red = awb_sums[static_cast<int>(BayerColor::kRed)] / awb_blocks / range;
+        stats_.awb_blue = awb_sums[static_cast<int>(BayerColor::kBlue)] / awb_blocks / range;
+        stats_.awb_green = (awb_sums[static_cast<int>(BayerColor::kGreenRed)] +
+                            awb_sums[static_cast<int>(BayerColor::kGreenBlue)]) /
+                           (2.0 * awb_blocks) / range;
     }
 
     argb_.resize(static_cast<size_t>(width) * height * 4);

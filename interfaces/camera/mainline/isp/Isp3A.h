@@ -14,8 +14,9 @@
 namespace aidl::android::hardware::camera::mainline {
 
 // Auto exposure and white balance for the software ISP, from its statistics:
-//   AWB: gray world, i.e. gains that make the mean red and blue match green.
-//   AE:  brings the mean luminance to mid gray, with the sensor's exposure
+//   AWB: gray world over unclipped blocks, clamped to the illuminant locus.
+//   AE:  brings the center-weighted luminance to the target, protecting
+//        highlights, with the sensor's exposure
 //        time first (V4L2_CID_EXPOSURE, within the current frame length, so
 //        the frame rate stays), then its analogue gain (V4L2_CID_ANALOGUE_GAIN
 //        or V4L2_CID_GAIN), then the ISP's digital gain.
@@ -30,8 +31,8 @@ class Isp3A {
     // Frames AE skips after a change.
     static constexpr int kSettleFrames = 2;
     static constexpr double kMaxDigitalGain = 4.0;
-    static constexpr double kMinWhiteBalanceGain = 0.25;
-    static constexpr double kMaxWhiteBalanceGain = 4.0;
+    static constexpr double kMinWhiteBalanceGain = 0.4;
+    static constexpr double kMaxWhiteBalanceGain = 3.0;
 
     // `sensor` gets the exposure / gain controls; may be null, then only
     // digital gain is used.

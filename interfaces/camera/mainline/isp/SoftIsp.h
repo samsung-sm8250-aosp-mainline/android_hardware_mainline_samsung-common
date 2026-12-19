@@ -25,6 +25,15 @@ struct IspStats {
     double green = 0.0;
     double blue = 0.0;
     double saturated = 0.0;
+    // Means over blocks that are neither clipped nor near black, for AWB;
+    // zero when too few such blocks.
+    double awb_red = 0.0;
+    double awb_green = 0.0;
+    double awb_blue = 0.0;
+    // Center-weighted block luminance over the plain mean, for AE metering.
+    double metering_weight = 1.0;
+    // 97th percentile block luminance, for AE highlight protection.
+    double highlight = 0.0;
 };
 
 // What 3A tells the ISP to apply.
@@ -71,6 +80,7 @@ class SoftIsp {
     int lut_bits_ = 0;
 
     std::vector<uint16_t> row_;
+    std::vector<uint16_t> stats_row_;
     // The frame after the lookup tables, one byte per sample.
     std::vector<uint8_t> mosaic_;
     // Demosaiced, libyuv ARGB (B, G, R, A in memory).

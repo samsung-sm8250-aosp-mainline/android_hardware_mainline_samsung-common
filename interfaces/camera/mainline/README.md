@@ -281,11 +281,13 @@ Raw Bayer capture modes are processed on the CPU, frame by frame:
    correction matrix.
 
 There is no lens shading correction, denoising, sharpening or colour
-correction. Statistics of every frame (mean per colour, clipped samples)
-drive:
+correction. Statistics of every frame (mean per colour, clipped samples,
+block luminance histogram) drive:
 
-* auto white balance: gray world, smoothed;
-* auto exposure: towards the configured mean luminance, with the sensor's `V4L2_CID_EXPOSURE`
+* auto white balance: gray world over unclipped blocks, clamped to the
+  illuminant locus, smoothed;
+* auto exposure: towards the configured center-weighted luminance, with
+  highlight protection, with the sensor's `V4L2_CID_EXPOSURE`
   first (within the current frame length, so the frame rate is kept), then
   `V4L2_CID_ANALOGUE_GAIN` (or `V4L2_CID_GAIN`, taking its minimum as 1x),
   then up to 4x digital gain. It waits two frames after each change for it
