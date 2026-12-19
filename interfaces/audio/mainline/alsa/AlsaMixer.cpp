@@ -261,7 +261,20 @@ void ApplyElementPlaybackVolume(snd_mixer_elem_t* elem, float clamped, bool allo
             const double attenuation_mdb = 6000.0 * std::log10(static_cast<double>(clamped));
             target_db = top_db + std::lround(attenuation_mdb);
         }
-        snd_mixer_selem_set_playback_dB_all(elem, std::clamp(target_db, min_db, top_db), -1);
+        target_db = std::clamp(target_db, min_db, top_db);
+        long min_v = 0, max_v = 0;
+        if (snd_mixer_selem_get_playback_volume_range(elem, &min_v, &max_v) == 0 &&
+            max_v > min_v) {
+            const long raw = min_v + std::lround(static_cast<double>(target_db - min_db) *
+                                                 (max_v - min_v) / (max_db - min_db));
+            const int err = snd_mixer_selem_set_playback_volume_all(
+                    elem, std::clamp(raw, min_v, max_v));
+            LOG(INFO) << "SetPlaybackVolume: '" << snd_mixer_selem_get_name(elem) << "' raw "
+                      << std::clamp(raw, min_v, max_v) << " [" << min_v << ".." << max_v
+                      << "] err " << err;
+            return;
+        }
+        snd_mixer_selem_set_playback_dB_all(elem, target_db, -1);
         return;
     }
     if (!allow_raw_fallback) return;
