@@ -55,6 +55,19 @@ TEST_F(DevicePropertiesTest, Optics) {
     EXPECT_FALSE(Load({"sensor"}).focal_length_mm.has_value());
 }
 
+TEST_F(DevicePropertiesTest, Ccm) {
+    auto& value = values_["vendor.camera.device.sensor.ccm"];
+    value = "1.8,-0.5,-0.3,-0.2,1.4,-0.2,0.1,-0.6,1.5";
+    const auto props = Load({"sensor"});
+    ASSERT_TRUE(props.ccm.has_value());
+    EXPECT_EQ((*props.ccm)[0], 1.8);
+    EXPECT_EQ((*props.ccm)[8], 1.5);
+    for (const char* invalid : {"1,0,0,0,1,0,0,0", "2,0,0,0,1,0,0,0,1", "a,0,0,0,1,0,0,0,1"}) {
+        value = invalid;
+        EXPECT_FALSE(Load({"sensor"}).ccm.has_value()) << invalid;
+    }
+}
+
 TEST_F(DevicePropertiesTest, AnySelectorMatches) {
     values_["vendor.camera.device.usb:046d:082d.internal"] = "true";
     values_["vendor.camera.device.video0.enabled"] = "0";

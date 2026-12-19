@@ -78,6 +78,27 @@ std::optional<int> ParseBlackLevel(const std::string& value) {
     return level;
 }
 
+std::optional<std::array<double, 9>> ParseCcm(const std::string& value) {
+    std::array<double, 9> ccm;
+    const char* cursor = value.c_str();
+    for (size_t i = 0; i < ccm.size(); ++i) {
+        char* end = nullptr;
+        ccm[i] = std::strtod(cursor, &end);
+        if (end == cursor || !std::isfinite(ccm[i]) || std::abs(ccm[i]) > 4.0) return std::nullopt;
+        cursor = end;
+        if (i + 1 < ccm.size()) {
+            if (*cursor != ',') return std::nullopt;
+            ++cursor;
+        }
+    }
+    if (*cursor != '\0') return std::nullopt;
+    for (int row = 0; row < 3; ++row) {
+        const double sum = ccm[3 * row] + ccm[3 * row + 1] + ccm[3 * row + 2];
+        if (sum < 0.8 || sum > 1.2) return std::nullopt;
+    }
+    return ccm;
+}
+
 std::optional<std::vector<std::string>> ParseLedNames(const std::string& value) {
     if (value == "none") return std::vector<std::string>{};
     std::vector<std::string> names;
@@ -159,6 +180,7 @@ Properties::DeviceProperties Properties::LoadDeviceProperties(
         Merge(&merged.flash_led, prefix, "flash_led", get, ParseLedNames);
         Merge(&merged.ae_target, prefix, "ae_target_percent", get, ParseAeTarget);
         Merge(&merged.black_level, prefix, "black_level", get, ParseBlackLevel);
+        Merge(&merged.ccm, prefix, "ccm", get, ParseCcm);
         Merge(&merged.order, prefix, "order", get, ParseOrder);
         Merge(&merged.focal_length_mm, prefix, "focal_length_mm", get, ParsePositiveDouble);
         Merge(&merged.aperture, prefix, "aperture", get, ParsePositiveDouble);

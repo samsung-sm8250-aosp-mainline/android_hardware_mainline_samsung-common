@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <functional>
 #include <optional>
 #include <string>
@@ -82,6 +83,8 @@ struct Properties {
         // Black level of a raw Bayer sensor, in its bit depth (e.g. 64 of
         // 1023 at 10 bit) for the software ISP.
         std::optional<int> black_level;
+        // Row-major 3x3 colour correction matrix for the software ISP.
+        std::optional<std::array<double, 9>> ccm;
         // Mean linear luminance for software AE, normalized to [0, 1].
         std::optional<double> ae_target;
         std::optional<int> order;

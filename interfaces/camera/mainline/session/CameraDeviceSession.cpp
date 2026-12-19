@@ -115,7 +115,8 @@ CameraDeviceSession::CameraDeviceSession(std::string name,
       flash_(std::move(flash)),
       capture_(std::move(device), std::move(pipeline),
                description_->candidate().properties.black_level,
-               description_->candidate().properties.ae_target),
+               description_->candidate().properties.ae_target,
+               description_->candidate().properties.ccm),
       flash_control_(flash_ != nullptr) {
     jpeg_context_.characteristics = &description_->characteristics();
     jpeg_context_.make = ::android::base::GetProperty("ro.product.manufacturer", "");

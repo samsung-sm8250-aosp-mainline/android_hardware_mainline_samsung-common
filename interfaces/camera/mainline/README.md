@@ -275,14 +275,16 @@ Raw Bayer capture modes are processed on the CPU, frame by frame:
 
 1. Black level (per-device `black_level`, by default 16 at 8 bit, i.e. 64 at
    10 bit, as on most sensors), white balance and digital gain, and the sRGB
-   gamma curve, in one lookup table per Bayer colour.
-2. Bilinear demosaicing.
-3. RGB to I420 (BT.601), with 25% extra saturation, as there is no colour
+   gamma curve, in one lookup table per Bayer colour. With a per-device
+   `ccm` the table is linear instead.
+2. Bilinear demosaicing, then the colour correction matrix in the linear
+   domain and gamma, when `ccm` is set.
+3. RGB to I420 (BT.601), with 25% extra saturation when there is no colour
    correction matrix.
 
-There is no lens shading correction, denoising, sharpening or colour
-correction. Statistics of every frame (mean per colour, clipped samples,
-block luminance histogram) drive:
+There is no lens shading correction, denoising or sharpening. Statistics of
+every frame (mean per colour, clipped samples, block luminance histogram)
+drive:
 
 * auto white balance: gray world over unclipped blocks, clamped to the
   illuminant locus, smoothed;
@@ -389,6 +391,7 @@ adb logcat -s MainlineCamera_Discovery
 | `advertise_rgb` | bool | Overrides the global `advertise_rgb`. |
 | `ae_target_percent` | int | Mean linear luminance for software auto exposure, in percent (1–100, default 24). |
 | `black_level` | int | Black level of a raw Bayer sensor in its bit depth (e.g. `64` of 1023 at 10 bit), for the software ISP. |
+| `ccm` | string | Row-major 3x3 colour correction matrix for white-balanced linear RGB, nine comma-separated numbers, rows summing to about 1, for the software ISP. |
 | `order`    | int  | Camera ID sort key per facing, lower = lower ID (default 1000); set main camera lowest. |
 | `flash_led` | string | The camera's flash LEDs: comma separated LED class device names (`white:flash,yellow:flash`), or `none`. Setting it on any camera turns off the automatic assignment. |
 

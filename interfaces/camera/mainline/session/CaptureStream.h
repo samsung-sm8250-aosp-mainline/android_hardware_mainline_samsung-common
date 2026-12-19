@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <optional>
 
@@ -29,11 +30,12 @@ class CaptureStream {
     // `pipeline` is set for a sensor behind a media controller; the pipeline
     // is configured before the video node, and the sensor gets the camera
     // controls. Raw Bayer capture modes go through the software ISP, with
-    // `black_level` for SoftIsp and `ae_target` for Isp3A.
+    // `black_level` and `ccm` for SoftIsp, `ae_target` for Isp3A.
     CaptureStream(std::unique_ptr<VideoDevice> device,
                   std::unique_ptr<PipelineController> pipeline = nullptr,
                   std::optional<int> black_level = std::nullopt,
-                  std::optional<double> ae_target = std::nullopt);
+                  std::optional<double> ae_target = std::nullopt,
+                  std::optional<std::array<double, 9>> ccm = std::nullopt);
     ~CaptureStream();
 
     // Sets the capture mode for the next frames. Stops streaming; the next

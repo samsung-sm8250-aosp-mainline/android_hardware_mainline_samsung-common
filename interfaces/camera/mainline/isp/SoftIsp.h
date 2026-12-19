@@ -46,11 +46,13 @@ struct IspParams {
 };
 
 // A minimal ISP on the CPU for sensors that only deliver raw Bayer data:
-//   1. black level, white balance and digital gain, sRGB gamma: one lookup
-//      table per Bayer colour, from the raw sample to 8 bit;
-//   2. bilinear demosaicing to RGB;
-//   3. RGB to I420 (BT.601), with a little extra saturation, as there is no
-//      colour correction matrix.
+//   1. black level, white balance and digital gain: one lookup table per
+//      Bayer colour, from the raw sample to sRGB gamma 8 bit, or to linear
+//      16 bit when a colour correction matrix is set;
+//   2. bilinear demosaicing to RGB, then the matrix in the linear domain
+//      and gamma, when set;
+//   3. RGB to I420 (BT.601), with a little extra saturation when there is
+//      no colour correction matrix.
 // There is no lens shading correction, denoising or sharpening.
 class SoftIsp {
   public:
@@ -58,8 +60,11 @@ class SoftIsp {
     static constexpr double kSaturation = 1.25;
 
     // `black_level` in the sensor's bit depth; nullopt: 16 at 8 bit (64 at
-    // 10 bit), common to most sensors.
-    explicit SoftIsp(std::optional<int> black_level = std::nullopt) : black_level_(black_level) {}
+    // 10 bit), common to most sensors. `ccm` is a row-major 3x3 colour
+    // correction matrix for white-balanced linear RGB.
+    explicit SoftIsp(std::optional<int> black_level = std::nullopt,
+                     std::optional<std::array<double, 9>> ccm = std::nullopt)
+        : black_level_(black_level), ccm_(ccm) {}
 
     // Processes one frame of `format` (a Bayer format, see IsIspPixelFormat())
     // into `out`, and gathers its statistics. False if the frame is unusable.
@@ -72,17 +77,21 @@ class SoftIsp {
     void BuildLuts(const BayerFormat& bayer, const IspParams& params);
 
     const std::optional<int> black_level_;
+    const std::optional<std::array<double, 9>> ccm_;
     IspStats stats_;
 
-    // Lookup tables by BayerColor, and what they were built for.
+    // Lookup tables by BayerColor, and what they were built for. With a
+    // matrix the tables are linear 16 bit instead of gamma 8 bit.
     std::array<std::vector<uint8_t>, 4> luts_;
+    std::array<std::vector<uint16_t>, 4> linear_luts_;
     std::optional<IspParams> lut_params_;
     int lut_bits_ = 0;
 
     std::vector<uint16_t> row_;
     std::vector<uint16_t> stats_row_;
-    // The frame after the lookup tables, one byte per sample.
+    // The frame after the lookup tables, one sample per pixel.
     std::vector<uint8_t> mosaic_;
+    std::vector<uint16_t> linear_mosaic_;
     // Demosaiced, libyuv ARGB (B, G, R, A in memory).
     std::vector<uint8_t> argb_;
 };

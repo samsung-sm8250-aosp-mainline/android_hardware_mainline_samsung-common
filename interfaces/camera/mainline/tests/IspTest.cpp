@@ -177,6 +177,31 @@ TEST_F(SoftIspTest, StatsBlocks) {
     EXPECT_NEAR(isp_.stats().awb_red, 0.4686, 0.001);
 }
 
+TEST(SoftIspCcmTest, IdentitySkipsSaturation) {
+    const BayerFormat bayer = *GetBayerFormat(V4L2_PIX_FMT_SGRBG8);
+    constexpr int kWidth = 64;
+    constexpr int kHeight = 48;
+    auto data = Mosaic(bayer, kWidth, kHeight, 200, 100, 50);
+    CaptureFormat format;
+    format.fourcc = V4L2_PIX_FMT_SGRBG8;
+    format.width = kWidth;
+    format.height = kHeight;
+    format.planes = {{kWidth, kWidth * kHeight}};
+    CapturedFrame frame;
+    frame.planes = {{data.data(), data.size()}};
+
+    SoftIsp plain;
+    I420Image plain_image;
+    ASSERT_TRUE(plain.Process(format, frame, {}, &plain_image));
+
+    SoftIsp corrected(std::nullopt,
+                      std::array<double, 9>{1, 0, 0, 0, 1, 0, 0, 0, 1});
+    I420Image corrected_image;
+    ASSERT_TRUE(corrected.Process(format, frame, {}, &corrected_image));
+    EXPECT_LT(std::abs(corrected_image.v()[0] - 128), std::abs(plain_image.v()[0] - 128));
+    EXPECT_NEAR(corrected_image.y()[0], plain_image.y()[0], 2);
+}
+
 TEST(SoftIspBlackLevelTest, Applied) {
     const BayerFormat bayer = *GetBayerFormat(V4L2_PIX_FMT_SGRBG8);
     constexpr int kWidth = 64;

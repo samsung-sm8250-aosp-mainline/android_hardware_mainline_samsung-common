@@ -65,7 +65,7 @@ Correctness first:
 
 Quality, mostly for the phones (CAMSS + software ISP):
 
-3. Software ISP: colour correction matrix, lens shading correction,
+3. Software ISP: lens shading correction,
    denoising / sharpening; multithreaded or NEON demosaicing (full
    resolution, e.g. 13 MP, is slow); flicker (50 / 60 Hz) aware exposure;
    advertise longer minimum frame durations for raw modes where processing
