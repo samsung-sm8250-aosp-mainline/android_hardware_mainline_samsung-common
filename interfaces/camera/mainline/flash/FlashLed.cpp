@@ -36,8 +36,12 @@ using ::android::base::unique_fd;
 
 class SysfsFlashLed : public FlashLed {
   public:
-    SysfsFlashLed(std::string name, std::string dir, int32_t max_level)
-        : name_(std::move(name)), dir_(std::move(dir)), max_level_(max_level) {}
+    SysfsFlashLed(std::string name, std::string dir, int32_t max_level,
+                  int32_t max_flash_level = 0)
+        : name_(std::move(name)),
+          dir_(std::move(dir)),
+          max_level_(max_level),
+          max_flash_level_(max_flash_level) {}
 
     ~SysfsFlashLed() override { SetLevel(0); }
 
@@ -45,26 +49,42 @@ class SysfsFlashLed : public FlashLed {
     int32_t MaxLevel() const override { return max_level_; }
 
     Result<void> SetLevel(int32_t level) override {
-        const std::string path = dir_ + "/brightness";
+        if (level <= 0 && HasStrobe()) WriteAttr("flash_strobe", 0);
+        return WriteAttr("brightness", std::clamp(level, 0, max_level_));
+    }
+
+    bool HasStrobe() const override { return max_flash_level_ > 0; }
+
+    Result<void> Strobe(int32_t timeout_us) override {
+        if (!HasStrobe()) return Error(ENOTSUP) << name_ << ": no flash strobe";
+        if (auto r = WriteAttr("flash_brightness", max_flash_level_); !r.ok()) return r;
+        if (auto r = WriteAttr("flash_timeout", timeout_us); !r.ok()) return r;
+        return WriteAttr("flash_strobe", 1);
+    }
+
+  private:
+    Result<void> WriteAttr(const char* attr, int32_t value) {
+        const std::string path = dir_ + "/" + attr;
         unique_fd fd(TEMP_FAILURE_RETRY(open(path.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC)));
         if (fd.get() < 0) return ErrnoError() << "failed to open " << path;
-        const std::string value = std::to_string(std::clamp(level, 0, max_level_));
-        if (TEMP_FAILURE_RETRY(write(fd.get(), value.data(), value.size())) < 0) {
-            return ErrnoError() << "failed to write " << value << " to " << path;
+        const std::string text = std::to_string(value);
+        if (TEMP_FAILURE_RETRY(write(fd.get(), text.data(), text.size())) < 0) {
+            return ErrnoError() << "failed to write " << text << " to " << path;
         }
         return {};
     }
 
-  private:
     const std::string name_;
     const std::string dir_;
     const int32_t max_level_;
+    const int32_t max_flash_level_;
 };
 
 class V4l2FlashLed : public FlashLed {
   public:
-    V4l2FlashLed(std::string devnode, unique_fd fd, std::optional<v4l2_queryctrl> intensity)
-        : name_(std::move(devnode)), fd_(std::move(fd)), intensity_(intensity) {}
+    V4l2FlashLed(std::string devnode, unique_fd fd, std::optional<v4l2_queryctrl> intensity,
+                 bool strobe = false)
+        : name_(std::move(devnode)), fd_(std::move(fd)), intensity_(intensity), strobe_(strobe) {}
 
     ~V4l2FlashLed() override { SetLevel(0); }
 
@@ -98,10 +118,22 @@ class V4l2FlashLed : public FlashLed {
         return {};
     }
 
+    bool HasStrobe() const override { return strobe_; }
+
+    Result<void> Strobe(int32_t timeout_us) override {
+        if (!strobe_) return Error(ENOTSUP) << name_ << ": no flash strobe";
+        SetV4l2Control(fd_.get(), name_.c_str(), V4L2_CID_FLASH_TIMEOUT, timeout_us);
+        if (!SetV4l2Control(fd_.get(), name_.c_str(), V4L2_CID_FLASH_STROBE, 1)) {
+            return Error(EIO) << name_ << ": failed to fire the flash strobe";
+        }
+        return {};
+    }
+
   private:
     const std::string name_;
     unique_fd fd_;
     const std::optional<v4l2_queryctrl> intensity_;
+    const bool strobe_;
 };
 
 std::string ToLower(std::string value) {
@@ -124,7 +156,12 @@ Result<std::unique_ptr<FlashLed>> OpenSysfsFlashLed(const std::string& name,
     if (!::android::base::ParseInt(*max, &max_level, 1)) {
         return Error(EINVAL) << dir << ": invalid max_brightness \"" << *max << "\"";
     }
-    return std::make_unique<SysfsFlashLed>(name, dir, max_level);
+    int32_t max_flash_level = 0;
+    if (const auto flash_max = ReadSysfsString(dir + "/max_flash_brightness");
+        flash_max.has_value() && ReadSysfsString(dir + "/flash_strobe").has_value()) {
+        ::android::base::ParseInt(*flash_max, &max_flash_level, 0);
+    }
+    return std::make_unique<SysfsFlashLed>(name, dir, max_level, max_flash_level);
 }
 
 Result<std::unique_ptr<FlashLed>> OpenV4l2FlashLed(const std::string& devnode) {
@@ -140,7 +177,8 @@ Result<std::unique_ptr<FlashLed>> OpenV4l2FlashLed(const std::string& devnode) {
         !(query.flags & V4L2_CTRL_FLAG_DISABLED) && query.maximum >= query.minimum) {
         intensity = query;
     }
-    return std::make_unique<V4l2FlashLed>(devnode, std::move(fd), intensity);
+    const bool strobe = HasV4l2Control(fd.get(), V4L2_CID_FLASH_STROBE);
+    return std::make_unique<V4l2FlashLed>(devnode, std::move(fd), intensity, strobe);
 }
 
 Result<std::unique_ptr<FlashLed>> OpenFlashLed(const std::string& name,

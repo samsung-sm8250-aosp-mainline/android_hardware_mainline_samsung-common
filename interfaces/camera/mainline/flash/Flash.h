@@ -62,6 +62,11 @@ class Flash {
     // brightness, or turns them off.
     void SetLit(bool lit);
 
+    bool HasStrobe() const;
+    // Fires the hardware strobe for `timeout_us`; false when no LED has one
+    // (the caller then lights the torch instead).
+    bool Strobe(int32_t timeout_us);
+
     // The camera went away: turns the LEDs off and stops reporting.
     void Detach();
 

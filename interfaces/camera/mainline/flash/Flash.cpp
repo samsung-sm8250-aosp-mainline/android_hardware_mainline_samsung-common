@@ -35,7 +35,8 @@ std::shared_ptr<Flash> Flash::Open(const std::vector<std::string>& names,
             LOG(WARNING) << "flash LED " << name << ": " << led.error().message();
             continue;
         }
-        LOG(INFO) << "flash LED " << name << ": " << (*led)->MaxLevel() << " level(s)";
+        LOG(INFO) << "flash LED " << name << ": " << (*led)->MaxLevel() << " level(s)"
+                  << ((*led)->HasStrobe() ? ", strobe" : ", torch only");
         leds.push_back(std::move(*led));
     }
     if (leds.empty()) return nullptr;
@@ -104,6 +105,26 @@ void Flash::SetLit(bool lit) {
     std::lock_guard<std::mutex> lock(lock_);
     if (!acquired_) return;
     ApplyLocked(lit ? max_level_ : 0);
+}
+
+bool Flash::HasStrobe() const {
+    return std::any_of(leds_.begin(), leds_.end(),
+                       [](const auto& led) { return led->HasStrobe(); });
+}
+
+bool Flash::Strobe(int32_t timeout_us) {
+    std::lock_guard<std::mutex> lock(lock_);
+    if (!acquired_) return false;
+    bool fired = false;
+    for (const auto& led : leds_) {
+        if (!led->HasStrobe()) continue;
+        if (auto result = led->Strobe(timeout_us); result.ok()) {
+            fired = true;
+        } else {
+            LOG(ERROR) << "flash LED " << led->Name() << ": " << result.error().message();
+        }
+    }
+    return fired;
 }
 
 void Flash::Detach() {

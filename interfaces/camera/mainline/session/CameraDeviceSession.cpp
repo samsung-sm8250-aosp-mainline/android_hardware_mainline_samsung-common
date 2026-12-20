@@ -441,7 +441,16 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
             parsed, std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count());
-    LightFlash(flash.lit);
+    // A still-capture flash fires the hardware strobe when there is one;
+    // the pre-flash and torch stay at torch brightness. The frame is taken
+    // after the settle time, inside the strobe timeout.
+    constexpr int32_t kStrobeTimeoutUs = 400'000;
+    if (flash.lit && !flash.keep_lit && flash_ != nullptr && flash_->HasStrobe() &&
+        flash_->Strobe(kStrobeTimeoutUs)) {
+        flash_lit_ = true;
+    } else {
+        LightFlash(flash.lit);
+    }
     const ::android::base::Result<int64_t> captured = [&]() -> ::android::base::Result<int64_t> {
         if (auto prepared = capture_.Prepare(parsed); !prepared.ok()) return prepared.error();
         return capture_.Capture(&frame_, flash.not_before_ns);

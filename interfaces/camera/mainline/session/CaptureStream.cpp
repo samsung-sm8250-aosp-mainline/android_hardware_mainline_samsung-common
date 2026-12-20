@@ -138,6 +138,11 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns) 
 
         if (frame->timestamp_ns > 0 && frame->timestamp_ns < not_before_ns &&
             stale++ < kMaxStaleFrames) {
+            // Let AE/AWB adapt to the lit flash while waiting out the
+            // settle time, instead of metering only the pre-flash.
+            if (raw_ && isp_.Process(*format_, *frame, isp_3a_.params(), image)) {
+                isp_3a_.Update(isp_.stats());
+            }
             if (auto queued = device_->QueueFrame(frame->index); !queued.ok()) {
                 if (queued.error().code().value() == ENODEV) return queued.error();
                 LOG(WARNING) << queued.error().message();

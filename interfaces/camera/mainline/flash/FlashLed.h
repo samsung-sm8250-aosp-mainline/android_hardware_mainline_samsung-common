@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -25,6 +26,12 @@ class FlashLed {
     virtual int32_t MaxLevel() const = 0;
     // Sets the brightness, 0 turns the LED off.
     virtual ::android::base::Result<void> SetLevel(int32_t level) = 0;
+    // Hardware flash strobe (LED class flash_brightness/flash_timeout/
+    // flash_strobe, or the V4L2 flash controls) at full flash current.
+    virtual bool HasStrobe() const { return false; }
+    virtual ::android::base::Result<void> Strobe(int32_t /*timeout_us*/) {
+        return ::android::base::Error(ENOTSUP) << Name() << ": no flash strobe";
+    }
 };
 
 // The directory LED class devices are listed in.
