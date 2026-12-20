@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cerrno>
 #include <chrono>
 
@@ -453,7 +454,11 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
     }
     const ::android::base::Result<int64_t> captured = [&]() -> ::android::base::Result<int64_t> {
         if (auto prepared = capture_.Prepare(parsed); !prepared.ok()) return prepared.error();
-        return capture_.Capture(&frame_, flash.not_before_ns);
+        const bool want_raw = std::any_of(request.outputs.begin(), request.outputs.end(),
+                                          [](const OutputBuffer& output) {
+                                              return output.stream.format == PixelFormat::RAW16;
+                                          });
+        return capture_.Capture(&frame_, flash.not_before_ns, want_raw ? &raw_frame_ : nullptr);
     }();
     if (flash.lit && !flash.keep_lit) {
         // Fired for this frame only.
@@ -511,6 +516,12 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
     metadata.SetU8(ANDROID_CONTROL_AF_STATE, capture_.af_state());
     metadata.SetU8(ANDROID_FLASH_STATE, flash.flash_state);
     metadata.SetU8(ANDROID_LENS_STATE, capture_.lens_state());
+    const SensorSettings sensor = capture_.sensor_settings();
+    metadata.SetI32(ANDROID_SENSOR_SENSITIVITY, sensor.sensitivity);
+    metadata.SetI64(ANDROID_SENSOR_EXPOSURE_TIME, sensor.exposure_time_ns);
+    metadata.SetI64(ANDROID_SENSOR_FRAME_DURATION, sensor.frame_duration_ns);
+    metadata.Set(ANDROID_COLOR_CORRECTION_GAINS,
+                 std::vector<float>(std::begin(sensor.color_gains), std::end(sensor.color_gains)));
     SendResult(std::move(result), &metadata);
 }
 
@@ -558,6 +569,22 @@ bool CameraDeviceSession::WriteOutput(OutputBuffer& output, const I420Image& ima
             }
             break;
         }
+        case PixelFormat::RAW16:
+            if (raw_frame_.size == size && !raw_frame_.samples.empty()) {
+                if (auto destination = buffers_->Lock(output.handle, size)) {
+                    const int32_t stride = destination->stride_bytes >= size.width * 2
+                                                   ? destination->stride_bytes
+                                                   : size.width * 2;
+                    for (int32_t row = 0; row < size.height; ++row) {
+                        memcpy(destination->data + static_cast<size_t>(row) * stride,
+                               raw_frame_.samples.data() + static_cast<size_t>(row) * size.width,
+                               static_cast<size_t>(size.width) * 2);
+                    }
+                    ok = true;
+                    buffers_->Unlock(output.handle);
+                }
+            }
+            break;
         default:
             LOG(ERROR) << name_ << ": stream " << output.stream_id << ": unsupported format "
                        << toString(output.stream.format);

@@ -98,10 +98,18 @@ const std::vector<int32_t> kRequestKeys = {
 
 // Result keys the session reports, in addition to the request keys.
 const std::vector<int32_t> kResultOnlyKeys = {
-        ANDROID_CONTROL_AE_STATE,  ANDROID_CONTROL_AF_STATE,
-        ANDROID_CONTROL_AWB_STATE, ANDROID_FLASH_STATE,
-        ANDROID_LENS_STATE,        ANDROID_REQUEST_PIPELINE_DEPTH,
-        ANDROID_SENSOR_TIMESTAMP,  ANDROID_STATISTICS_SCENE_FLICKER,
+        ANDROID_COLOR_CORRECTION_GAINS,
+        ANDROID_CONTROL_AE_STATE,
+        ANDROID_CONTROL_AF_STATE,
+        ANDROID_CONTROL_AWB_STATE,
+        ANDROID_FLASH_STATE,
+        ANDROID_LENS_STATE,
+        ANDROID_REQUEST_PIPELINE_DEPTH,
+        ANDROID_SENSOR_EXPOSURE_TIME,
+        ANDROID_SENSOR_FRAME_DURATION,
+        ANDROID_SENSOR_SENSITIVITY,
+        ANDROID_SENSOR_TIMESTAMP,
+        ANDROID_STATISTICS_SCENE_FLICKER,
 };
 
 bool IsJpegDataspace(Dataspace dataspace) {
@@ -123,7 +131,10 @@ std::shared_ptr<const CameraDescription> CameraDescription::Create(const CameraC
 }
 
 CameraDescription::CameraDescription(const CameraCandidate& candidate, int32_t flash_levels)
-    : candidate_(candidate), flash_levels_(flash_levels), planner_(candidate.formats) {}
+    : candidate_(candidate),
+      flash_levels_(flash_levels),
+      planner_(candidate.formats),
+      raw_mode_(planner_.RawMode()) {}
 
 void CameraDescription::BuildCharacteristics() {
     const Size array = planner_.MaxSize();
@@ -250,11 +261,13 @@ void CameraDescription::BuildCharacteristics() {
     }
 
     // android.request
-    m.Set(ANDROID_REQUEST_AVAILABLE_CAPABILITIES,
-          std::vector<uint8_t>{ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE});
+    std::vector<uint8_t> capabilities = {
+            ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE};
+    if (has_raw()) capabilities.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW);
+    m.Set(ANDROID_REQUEST_AVAILABLE_CAPABILITIES, capabilities);
     m.SetI32(ANDROID_REQUEST_MAX_NUM_INPUT_STREAMS, 0);
     m.Set(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS,
-          std::vector<int32_t>{0, kMaxProcessedStreams, kMaxStallingStreams});
+          std::vector<int32_t>{has_raw() ? 1 : 0, kMaxProcessedStreams, kMaxStallingStreams});
     m.SetI32(ANDROID_REQUEST_PARTIAL_RESULT_COUNT, 1);
     m.SetU8(ANDROID_REQUEST_PIPELINE_MAX_DEPTH, kPipelineMaxDepth);
     m.Set(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, kRequestKeys);
@@ -285,6 +298,17 @@ void CameraDescription::BuildCharacteristics() {
                                    {f, output.size.width, output.size.height, stall});
         }
     }
+    if (has_raw()) {
+        const auto f = static_cast<int32_t>(PixelFormat::RAW16);
+        configurations.insert(configurations.end(),
+                              {f, raw_mode_->size.width, raw_mode_->size.height,
+                               ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT});
+        min_durations.insert(min_durations.end(), {f, raw_mode_->size.width,
+                                                   raw_mode_->size.height,
+                                                   raw_mode_->MinFrameDurationNs()});
+        stall_durations.insert(stall_durations.end(),
+                               {f, raw_mode_->size.width, raw_mode_->size.height, 0});
+    }
     m.Set(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, configurations);
     m.Set(ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, min_durations);
     m.Set(ANDROID_SCALER_AVAILABLE_STALL_DURATIONS, stall_durations);
@@ -306,6 +330,33 @@ void CameraDescription::BuildCharacteristics() {
                                ANDROID_SENSOR_TEST_PATTERN_MODE_SOLID_COLOR,
                                ANDROID_SENSOR_TEST_PATTERN_MODE_BLACK});
     m.SetU8(ANDROID_SENSOR_READOUT_TIMESTAMP, ANDROID_SENSOR_READOUT_TIMESTAMP_NOT_SUPPORTED);
+    if (has_raw()) {
+        const auto bayer = GetBayerFormat(raw_mode_->fourcc);
+        const int bits = bayer.has_value() ? bayer->bits : 10;
+        const int32_t white = (1 << bits) - 1;
+        const int32_t black = std::clamp(
+                candidate_.properties.black_level.value_or(16 << (bits - 8)), 0, white - 1);
+        if (bayer.has_value()) {
+            // Pattern order is (0,0), (1,0), (0,1), (1,1); green is split by
+            // the colour it shares a row with.
+            const bool red_first = bayer->pattern[0] == BayerColor::kRed;
+            const bool blue_first = bayer->pattern[0] == BayerColor::kBlue;
+            const bool green_red_first = bayer->pattern[0] == BayerColor::kGreenRed;
+            m.SetU8(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT,
+                    red_first ? ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+                    : blue_first ? ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR
+                    : green_red_first ? ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG
+                                      : ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG);
+        }
+        m.SetI32(ANDROID_SENSOR_INFO_WHITE_LEVEL, white);
+        m.Set(ANDROID_SENSOR_BLACK_LEVEL_PATTERN,
+              std::vector<int32_t>{black, black, black, black});
+        // Nominal: gain and exposure are uncalibrated (see CaptureStream).
+        m.Set(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE, std::vector<int32_t>{100, 6400});
+        m.SetI32(ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY, 3200);
+        m.Set(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE,
+              std::vector<int64_t>{100'000, 1'000'000'000LL / std::max(min_rate, 1)});
+    }
 
     // android.statistics
     m.Set(ANDROID_STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES,
@@ -350,6 +401,7 @@ std::optional<CaptureMode> CameraDescription::PlanStreams(const device::StreamCo
 
     int processed = 0;
     int stalling = 0;
+    int raw = 0;
     std::vector<Size> sizes;
     for (const auto& stream : config.streams) {
         const std::string what = StringPrintf("stream %d (%dx%d %s)", stream.id, stream.width,
@@ -414,24 +466,32 @@ std::optional<CaptureMode> CameraDescription::PlanStreams(const device::StreamCo
                 }
                 ++processed;
                 break;
+            case PixelFormat::RAW16:
+                if (!has_raw() || stream.width != raw_mode_->size.width ||
+                    stream.height != raw_mode_->size.height) {
+                    *why = what + ": unsupported RAW size";
+                    return std::nullopt;
+                }
+                ++raw;
+                break;
             default:
                 *why = what + ": unsupported format";
                 return std::nullopt;
         }
 
         const Size size = {stream.width, stream.height};
-        if (!planner_.IsOutputSize(size)) {
+        if (stream.format != PixelFormat::RAW16 && !planner_.IsOutputSize(size)) {
             *why = what + ": unsupported size";
             return std::nullopt;
         }
         sizes.push_back(size);
     }
-    if (processed > kMaxProcessedStreams || stalling > kMaxStallingStreams) {
+    if (raw > 1 || processed > kMaxProcessedStreams || stalling > kMaxStallingStreams) {
         *why = StringPrintf("too many streams: %d processed, %d stalling", processed, stalling);
         return std::nullopt;
     }
 
-    auto mode = planner_.Plan(sizes);
+    auto mode = raw > 0 ? planner_.PlanRaw(sizes, raw_mode_->size) : planner_.Plan(sizes);
     if (!mode.has_value()) *why = "no capture mode covers all streams";
     return mode;
 }

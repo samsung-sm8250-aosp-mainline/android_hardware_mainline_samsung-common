@@ -170,3 +170,20 @@ void Isp3A::Expose(double ratio) {
 }
 
 }  // namespace aidl::android::hardware::camera::mainline
+
+namespace aidl::android::hardware::camera::mainline {
+
+double Isp3A::exposure_fraction() const {
+    if (!exposure_range_.has_value() || exposure_range_->maximum <= 0) return 0.5;
+    return std::clamp(static_cast<double>(exposure_) / exposure_range_->maximum, 0.01, 1.0);
+}
+
+double Isp3A::gain_factor() const {
+    double factor = params_.digital_gain;
+    if (gain_range_.has_value() && gain_range_->minimum > 0) {
+        factor *= static_cast<double>(gain_) / gain_range_->minimum;
+    }
+    return std::max(factor, 1.0);
+}
+
+}  // namespace aidl::android::hardware::camera::mainline

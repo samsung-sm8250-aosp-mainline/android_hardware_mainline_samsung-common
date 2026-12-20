@@ -14,6 +14,7 @@
 #include <aidl/android/hardware/camera/device/StreamConfiguration.h>
 
 #include "device/StreamPlanner.h"
+#include "isp/BayerFormat.h"
 #include "provider/Discovery.h"
 #include "utils/Metadata.h"
 
@@ -51,6 +52,8 @@ class CameraDescription {
     // ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES as (min, max) pairs.
     const std::vector<std::array<int32_t, 2>>& fps_ranges() const { return fps_ranges_; }
     int32_t jpeg_max_size() const { return jpeg_max_size_; }
+    bool has_raw() const { return raw_mode_.has_value(); }
+    Size raw_size() const { return raw_mode_.has_value() ? raw_mode_->size : Size{}; }
     float focal_length() const { return focal_length_; }
     float aperture() const { return aperture_; }
 
@@ -66,6 +69,7 @@ class CameraDescription {
     CameraCandidate candidate_;
     const int32_t flash_levels_;
     StreamPlanner planner_;
+    std::optional<CaptureMode> raw_mode_;
     float max_zoom_ = 1.0f;
     std::vector<std::array<int32_t, 2>> fps_ranges_;
     int32_t jpeg_max_size_ = 0;

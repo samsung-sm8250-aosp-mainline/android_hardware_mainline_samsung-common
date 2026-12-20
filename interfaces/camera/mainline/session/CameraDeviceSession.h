@@ -161,6 +161,7 @@ class CameraDeviceSession : public device::BnCameraDeviceSession {
     // worker is idle).
     CaptureStream capture_;
     I420Image frame_;
+    RawFrame raw_frame_;
     I420Image scratch_;
     JpegContext jpeg_context_;
     JpegWorkspace jpeg_workspace_;

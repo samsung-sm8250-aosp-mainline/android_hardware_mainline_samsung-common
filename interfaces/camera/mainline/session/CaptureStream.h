@@ -25,6 +25,20 @@ namespace aidl::android::hardware::camera::mainline {
 
 // The capture device of a session: streams in the capture mode of the
 // current stream configuration and turns frames into I420 images.
+// One raw Bayer frame, unpacked to 16 bit samples in sensor order.
+struct RawFrame {
+    Size size;
+    std::vector<uint16_t> samples;
+};
+
+// Nominal sensor settings of the last frame, for result metadata.
+struct SensorSettings {
+    int32_t sensitivity = 100;
+    int64_t exposure_time_ns = 0;
+    int64_t frame_duration_ns = 0;
+    float color_gains[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+};
+
 class CaptureStream {
   public:
     // `pipeline` is set for a sensor behind a media controller; the pipeline
@@ -51,7 +65,11 @@ class CaptureStream {
     // that fail to decode are skipped, and so are frames that started before
     // `not_before_ns` (CLOCK_MONOTONIC, e.g. before the flash came on).
     // ENODEV means the device is gone.
-    ::android::base::Result<int64_t> Capture(I420Image* image, int64_t not_before_ns = 0);
+    // `raw`, when set and the capture mode is raw Bayer, also receives the
+    // unpacked sensor samples of the same frame.
+    ::android::base::Result<int64_t> Capture(I420Image* image, int64_t not_before_ns = 0,
+                                             RawFrame* raw = nullptr);
+    SensorSettings sensor_settings() const;
 
     void Stop();
 

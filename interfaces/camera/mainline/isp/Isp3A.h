@@ -49,6 +49,11 @@ class Isp3A {
     void Update(const IspStats& stats);
 
     const IspParams& params() const { return params_; }
+    // Exposure as a fraction of the frame, from the exposure control range;
+    // 0.5 when the sensor has no exposure control. Nominal, uncalibrated.
+    double exposure_fraction() const;
+    // Analogue gain over its minimum, times digital gain. Nominal.
+    double gain_factor() const;
 
   private:
     // Applies a new total exposure (exposure lines x analogue gain factor x

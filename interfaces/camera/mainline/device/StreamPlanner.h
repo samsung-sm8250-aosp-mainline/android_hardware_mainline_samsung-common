@@ -74,6 +74,11 @@ class StreamPlanner {
     // rate wins), the smallest size, an uncompressed format, a format not
     // emulated by the driver.
     std::optional<CaptureMode> Plan(const std::vector<Size>& outputs) const;
+    // As Plan(), but the capture mode must be the raw Bayer mode of
+    // `raw_size` exactly, so a RAW output gets unscaled sensor samples.
+    std::optional<CaptureMode> PlanRaw(const std::vector<Size>& outputs, Size raw_size) const;
+    // Largest raw Bayer capture mode, if the sensor delivers one.
+    std::optional<CaptureMode> RawMode() const;
 
     const std::vector<CaptureMode>& Modes() const { return modes_; }
 

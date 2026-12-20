@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 
 #include <android-base/logging.h>
 
@@ -124,7 +125,7 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
     return {};
 }
 
-Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns) {
+Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, RawFrame* raw) {
     if (!format_.has_value() || !device_->IsStreaming()) {
         return Error(EINVAL) << device_->Info().name << ": not streaming";
     }
@@ -153,6 +154,23 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns) 
 
         const bool converted = raw_ ? isp_.Process(*format_, *frame, isp_3a_.params(), image)
                                     : ConvertToI420(*format_, *frame, image);
+        if (converted && raw != nullptr && raw_) {
+            const auto bayer = GetBayerFormat(format_->fourcc);
+            if (bayer.has_value() && !frame->planes.empty() && !format_->planes.empty()) {
+                raw->size = frame_size_;
+                raw->samples.resize(static_cast<size_t>(frame_size_.width) * frame_size_.height);
+                const uint32_t stride = format_->planes[0].bytes_per_line;
+                for (int32_t row = 0; row < frame_size_.height; ++row) {
+                    UnpackBayerRow(
+                            *bayer, frame->planes[0].data + static_cast<size_t>(row) * stride,
+                            static_cast<uint32_t>(frame_size_.width),
+                            raw->samples.data() + static_cast<size_t>(row) * frame_size_.width);
+                }
+            } else {
+                raw->size = {};
+                raw->samples.clear();
+            }
+        }
         if (raw_ && converted) isp_3a_.Update(isp_.stats());
         if (converted) {
             focus_control_.Update(focus_control_.MeasureSharpnessInRegion(*image),
@@ -175,6 +193,22 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns) 
 
 void CaptureStream::Stop() {
     device_->StopStreaming();
+}
+
+
+SensorSettings CaptureStream::sensor_settings() const {
+    SensorSettings settings;
+    settings.frame_duration_ns = interval_.ToNanoseconds();
+    settings.exposure_time_ns =
+            static_cast<int64_t>(settings.frame_duration_ns * isp_3a_.exposure_fraction());
+    settings.sensitivity =
+            std::clamp(static_cast<int32_t>(std::lround(100.0 * isp_3a_.gain_factor())), 100, 6400);
+    const IspParams& params = isp_3a_.params();
+    settings.color_gains[0] = static_cast<float>(params.red_gain);
+    settings.color_gains[1] = 1.0f;
+    settings.color_gains[2] = 1.0f;
+    settings.color_gains[3] = static_cast<float>(params.blue_gain);
+    return settings;
 }
 
 }  // namespace aidl::android::hardware::camera::mainline

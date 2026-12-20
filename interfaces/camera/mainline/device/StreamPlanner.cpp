@@ -100,6 +100,28 @@ std::vector<int32_t> StreamPlanner::FrameRates() const {
     return std::vector<int32_t>(rates.begin(), rates.end());
 }
 
+std::optional<CaptureMode> StreamPlanner::RawMode() const {
+    const CaptureMode* best = nullptr;
+    for (const auto& mode : modes_) {
+        if (!IsIspPixelFormat(mode.fourcc)) continue;
+        if (best == nullptr || mode.size.Area() > best->size.Area()) best = &mode;
+    }
+    if (best == nullptr) return std::nullopt;
+    return *best;
+}
+
+std::optional<CaptureMode> StreamPlanner::PlanRaw(const std::vector<Size>& outputs,
+                                                  Size raw_size) const {
+    for (const auto& mode : modes_) {
+        if (mode.size != raw_size || !IsIspPixelFormat(mode.fourcc)) continue;
+        const bool fits = std::all_of(outputs.begin(), outputs.end(), [&](const Size& output) {
+            return mode.size.Contains(output);
+        });
+        if (fits) return mode;
+    }
+    return std::nullopt;
+}
+
 std::optional<CaptureMode> StreamPlanner::Plan(const std::vector<Size>& outputs) const {
     Size needed;
     for (const auto& output : outputs) {

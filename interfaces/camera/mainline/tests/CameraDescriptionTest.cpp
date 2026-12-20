@@ -208,6 +208,38 @@ TEST(CameraDescriptionTest, FpsRanges) {
               200'000'000);
 }
 
+
+TEST(CameraDescriptionTest, RawCharacteristics) {
+    CameraCandidate candidate = Webcam(true, Facing::kBack, 90);
+    FormatDescription raw;
+    raw.fourcc = V4L2_PIX_FMT_SRGGB10P;
+    raw.sizes = {{4000, 3000, {{1, 30}}}, {1920, 1080, {{1, 60}}}};
+    candidate.formats = {raw};
+    auto description = CameraDescription::Create(candidate);
+    ASSERT_NE(description, nullptr);
+    EXPECT_TRUE(description->has_raw());
+    EXPECT_EQ(description->raw_size(), (Size{4000, 3000}));
+    const Metadata& m = description->characteristics();
+    EXPECT_EQ(m.GetU8(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT),
+              ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB);
+    EXPECT_EQ(m.GetI32(ANDROID_SENSOR_INFO_WHITE_LEVEL), 1023);
+    EXPECT_EQ(m.GetI32s(ANDROID_SENSOR_BLACK_LEVEL_PATTERN),
+              (std::vector<int32_t>{64, 64, 64, 64}));
+
+    std::string why;
+    auto mode = description->PlanStreams(
+            Config({MakeStream(0, 1920, 1080, PixelFormat::YCBCR_420_888),
+                    MakeStream(1, 4000, 3000, PixelFormat::RAW16)}),
+            &why);
+    ASSERT_TRUE(mode.has_value()) << why;
+    EXPECT_EQ(mode->size, (Size{4000, 3000}));
+    EXPECT_EQ(mode->fourcc, static_cast<uint32_t>(V4L2_PIX_FMT_SRGGB10P));
+
+    mode = description->PlanStreams(
+            Config({MakeStream(0, 1920, 1080, PixelFormat::RAW16)}), &why);
+    EXPECT_FALSE(mode.has_value());
+}
+
 TEST(CameraDescriptionTest, NoUsableSize) {
     CameraCandidate candidate = Webcam();
     candidate.formats.clear();
