@@ -110,6 +110,20 @@ TEST(StreamPlannerTest, IgnoresUnusableFormats) {
     EXPECT_EQ(planner.Modes().size(), 1u);
 }
 
+TEST(StreamPlannerTest, FrameRatesCapped) {
+    StreamPlanner planner({Format(V4L2_PIX_FMT_SRGGB10P,
+                                  {Frame(4000, 3000, {{1, 30}}),
+                                   Frame(1920, 1080, {{1, 240}, {1, 60}, {1, 30}})})});
+    EXPECT_EQ(planner.FrameRates(), (std::vector<int32_t>{30, 60}));
+    for (const auto& output : planner.OutputSizes()) {
+        if (output.size.Area() > 1920LL * 1080) {
+            EXPECT_GE(output.min_frame_duration_ns, 1'000'000'000LL / 30);
+        } else {
+            EXPECT_GE(output.min_frame_duration_ns, 1'000'000'000LL / 60);
+        }
+    }
+}
+
 TEST(StreamPlannerTest, FrameRates) {
     StreamPlanner planner(Webcam());
     EXPECT_EQ(planner.FrameRates(), (std::vector<int32_t>{5, 10, 15, 30}));

@@ -305,7 +305,8 @@ void CameraDescription::BuildCharacteristics() {
                                ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT});
         min_durations.insert(min_durations.end(), {f, raw_mode_->size.width,
                                                    raw_mode_->size.height,
-                                                   raw_mode_->MinFrameDurationNs()});
+                                                   std::max(raw_mode_->MinFrameDurationNs(),
+                                                            1'000'000'000LL / 30)});
         stall_durations.insert(stall_durations.end(),
                                {f, raw_mode_->size.width, raw_mode_->size.height, 0});
     }

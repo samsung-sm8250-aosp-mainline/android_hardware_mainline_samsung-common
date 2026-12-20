@@ -27,6 +27,13 @@ constexpr Size kStandardSizes[] = {
 // Frame rate up to which a higher one is preferred over a smaller size.
 constexpr int64_t kPreferredFrameDurationNs = 1'000'000'000LL / 30;
 
+// Advertised frame rate caps: the software ISP runs on the CPU, so sensor
+// high-speed modes (120/240 fps) are not offered as normal preview/video.
+constexpr int32_t kMaxFrameRate = 60;
+constexpr int64_t kMinFrameDurationNs = 1'000'000'000LL / kMaxFrameRate;
+constexpr int64_t kMinLargeFrameDurationNs = 1'000'000'000LL / 30;
+constexpr int64_t kLargeArea = 1920LL * 1080;
+
 // Frame rates are rounded to whole numbers; allow a little slack for
 // intervals like 1001/30000.
 int32_t FrameRate(int64_t frame_duration_ns) {
@@ -75,7 +82,9 @@ StreamPlanner::StreamPlanner(const std::vector<FormatDescription>& formats) {
             if (mode.size.Contains(size)) best = std::min(best, mode.MinFrameDurationNs());
         }
         if (best == std::numeric_limits<int64_t>::max() || best <= 0) continue;
-        output_sizes_.push_back({size, best});
+        const int64_t floor =
+                size.Area() > kLargeArea ? kMinLargeFrameDurationNs : kMinFrameDurationNs;
+        output_sizes_.push_back({size, std::max(best, floor)});
     }
     std::sort(output_sizes_.begin(), output_sizes_.end(),
               [](const OutputSize& a, const OutputSize& b) {
@@ -94,7 +103,7 @@ std::vector<int32_t> StreamPlanner::FrameRates() const {
     for (const auto& mode : modes_) {
         for (const auto& interval : mode.intervals) {
             const int32_t rate = FrameRate(interval.ToNanoseconds());
-            if (rate > 0) rates.insert(rate);
+            if (rate > 0 && rate <= kMaxFrameRate) rates.insert(rate);
         }
     }
     return std::vector<int32_t>(rates.begin(), rates.end());
