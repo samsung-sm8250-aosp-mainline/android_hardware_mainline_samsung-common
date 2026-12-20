@@ -20,7 +20,7 @@ Verification status, known issues and what is left: `TODO.md`.
 | Capture sessions, YUV and RGBA outputs    | done |
 | JPEG outputs with EXIF and thumbnail      | done |
 | Sensors behind a media controller pipeline (Qualcomm CAMSS, vimc, ...) delivering processed images | done |
-| Flash and torch (LED class devices, V4L2 flash sub-devices) | done, at torch brightness |
+| Flash and torch (LED class devices, V4L2 flash sub-devices) | done, strobe when the driver has one |
 | Raw Bayer sensors (software ISP)          | done, basic (CPU) |
 
 ## Packaging
@@ -220,7 +220,11 @@ Everything is derived from what the capture node offers:
   session: the fastest up to 30 fps, then the smallest that contains every
   stream, then uncompressed over MJPEG, then native over emulated formats.
 * AE target fps ranges: a fixed range for every frame rate the device offers,
-  plus a variable one from 15 fps up.
+  plus a variable one from 15 fps up. Advertised rates are capped at 60 fps
+  (30 fps above 1080p); sensor high-speed modes are not offered.
+* Raw Bayer sensors also offer one `RAW_SENSOR` stream at the largest raw
+  size, with CFA, white/black level and nominal sensitivity/exposure
+  metadata. No colour calibration matrices are provided.
 * Digital zoom up to 4x, center crop only.
 * Fixed focus, no manual sensor or post processing controls.
 * With a flash (see [Flash and torch](#flash-and-torch)): `FLASH_INFO_AVAILABLE`,
@@ -320,9 +324,11 @@ disables the LED's sysfs interface.
 * The torch (`setTorchMode()`, strength levels) works while the camera is
   closed, and becomes unavailable (and off) while it is open. Status changes
   are reported to the framework.
-* There is no strobe synchronized with the sensor. Firing the flash lights
-  the LEDs at full torch brightness and captures a frame that started at
-  least 150 ms after they came on:
+* Still captures fire the hardware strobe (`flash_brightness`/
+  `flash_timeout`/`flash_strobe`, or the V4L2 flash controls) for 400 ms
+  when the driver exposes one, and capture a frame that started at least
+  150 ms after it fired, while AE adapts to the lit frames. Without a
+  strobe the LEDs are lit at full torch brightness instead:
   * `FLASH_MODE_TORCH` lights them while requested, `FLASH_MODE_SINGLE` for
     the request's frame.
   * With `AE_MODE_ON_ALWAYS_FLASH` / `ON_AUTO_FLASH`, still captures fire the
