@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <limits>
 
 #include <android-base/logging.h>
@@ -20,11 +21,16 @@ namespace aidl::android::hardware::camera::mainline {
 
 namespace {
 
-// Minimum relative peak over the scan minimum to treat contrast AF as locked.
-constexpr double kPeakRatio = 1.04;
+// Minimum peak over the full-range minimum to treat contrast AF as locked.
+// At a range edge the peak is unproven (the curve may still be rising past
+// the end stop, or noise put it there), so it needs a stronger peak.
+constexpr double kPeakRatio = 1.20;
+constexpr double kEdgePeakRatio = 1.45;
 // Relative sharpness change in continuous AF that triggers a re-scan.
-constexpr double kBlurDropRatio = 0.72;
-constexpr double kSharpJumpRatio = 1.45;
+constexpr double kBlurDropRatio = 0.65;
+constexpr double kSharpJumpRatio = 1.60;
+// VCM settle time after a move, on top of one frame duration.
+constexpr int64_t kSettleNs = 40'000'000;
 
 }  // namespace
 
@@ -40,6 +46,9 @@ void FocusControl::Start() {
     locked_sharpness_ = 0.0;
     cooldown_frames_ = 0;
     blur_frames_ = 0;
+    scans_done_ = 0;
+    samples_ = 0;
+    sample_sum_ = 0.0;
     af_state_ = ANDROID_CONTROL_AF_STATE_INACTIVE;
     lens_state_ = ANDROID_LENS_STATE_STATIONARY;
     range_.reset();
@@ -84,6 +93,9 @@ std::vector<int32_t> FocusControl::BuildSweep(int32_t lo, int32_t hi, int steps)
 
 void FocusControl::MoveTo(int32_t pos) {
     pos = Quantize(pos);
+    move_time_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
     if (lens_ != nullptr && pos != position_) {
         if (lens_->SetControl(V4L2_CID_FOCUS_ABSOLUTE, pos)) position_ = pos;
     } else {
@@ -103,6 +115,8 @@ void FocusControl::BeginScan(bool active) {
     best_pos_ = scan_positions_[0];
     best_score_ = -1.0;
     min_score_ = std::numeric_limits<double>::max();
+    samples_ = 0;
+    sample_sum_ = 0.0;
     MoveTo(scan_positions_[0]);
     settle_frames_ = kSettleFrames;
     af_state_ = active ? ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN
@@ -111,8 +125,9 @@ void FocusControl::BeginScan(bool active) {
 }
 
 void FocusControl::BeginFineScan() {
+    coarse_min_score_ = min_score_;
     const int32_t coarse_span =
-            std::max<int32_t>((range_->maximum - range_->minimum) / kCoarseSteps * 2 / 3, 1);
+            std::max<int32_t>((range_->maximum - range_->minimum) / kCoarseSteps, 1);
     const int32_t lo = std::max(range_->minimum, best_pos_ - coarse_span);
     const int32_t hi = std::min(range_->maximum, best_pos_ + coarse_span);
     scan_positions_ = BuildSweep(lo, hi, kFineSteps);
@@ -124,6 +139,9 @@ void FocusControl::BeginFineScan() {
     scan_index_ = 1;
     best_score_ = -1.0;
     min_score_ = std::numeric_limits<double>::max();
+    samples_ = 0;
+    sample_sum_ = 0.0;
+    fine_scores_.clear();
     MoveTo(scan_positions_[0]);
     settle_frames_ = kSettleFrames;
 }
@@ -146,12 +164,31 @@ void FocusControl::LockResult() {
 }
 
 void FocusControl::FinishScan() {
-    focused_ = best_score_ > min_score_ * kPeakRatio || min_score_ <= 0.0;
+    ++scans_done_;
+    const bool at_edge = best_pos_ <= range_->minimum || best_pos_ >= range_->maximum;
+    const double ratio = at_edge ? kEdgePeakRatio : kPeakRatio;
+    focused_ = coarse_min_score_ <= 0.0 || best_score_ >= coarse_min_score_ * ratio;
     LOG(INFO) << "AF: scan done focused=" << focused_ << " best_pos=" << best_pos_
-              << " best=" << best_score_ << " min=" << min_score_;
+              << " best=" << best_score_ << " coarse_min=" << coarse_min_score_
+              << " edge=" << at_edge;
     locked_sharpness_ = std::max(best_score_, 0.0);
-    if (best_pos_ != position_) {
-        MoveTo(best_pos_);
+    // Park at the parabolic peak of the fine samples when it is interior.
+    int32_t park = best_pos_;
+    for (size_t i = 1; i + 1 < fine_scores_.size(); ++i) {
+        if (fine_scores_[i].first != best_pos_) continue;
+        const double y0 = fine_scores_[i - 1].second;
+        const double y1 = fine_scores_[i].second;
+        const double y2 = fine_scores_[i + 1].second;
+        const double denom = y0 - 2.0 * y1 + y2;
+        if (denom < 0.0) {
+            const double step = fine_scores_[i + 1].first - fine_scores_[i].first;
+            const double offset = std::clamp(0.5 * (y0 - y2) / denom, -1.0, 1.0);
+            park = Quantize(best_pos_ + static_cast<int32_t>(std::lround(offset * step)));
+        }
+        break;
+    }
+    if (park != position_) {
+        MoveTo(park);
         state_ = State::kSettling;
         settle_frames_ = kSettleFrames;
         lens_state_ = ANDROID_LENS_STATE_MOVING;
@@ -237,7 +274,7 @@ void FocusControl::Prepare(const RequestSettings& settings) {
     }
 }
 
-void FocusControl::Update(double sharpness) {
+void FocusControl::Update(double sharpness, int64_t frame_timestamp_ns) {
     if (!range_.has_value() || mode_ == ANDROID_CONTROL_AF_MODE_OFF) return;
 
     if (state_ == State::kIdle) {
@@ -253,12 +290,21 @@ void FocusControl::Update(double sharpness) {
                 if (++blur_frames_ >= kBlurConfirmFrames) BeginScan(/*active=*/false);
             } else {
                 blur_frames_ = 0;
+                // Track slow scene drift so the reference does not go stale.
+                if (sharpness > locked_sharpness_ * 0.85 &&
+                    sharpness < locked_sharpness_ * 1.18) {
+                    locked_sharpness_ = locked_sharpness_ * 0.95 + sharpness * 0.05;
+                }
             }
         }
         return;
     }
 
-    if (settle_frames_ > 0) {
+    if (frame_timestamp_ns > 0 && move_time_ns_ > 0) {
+        // Frame timestamps are end-of-readout; the exposure started about
+        // one frame duration earlier and must begin after the VCM settled.
+        if (frame_timestamp_ns < move_time_ns_ + kSettleNs + frame_duration_ns_) return;
+    } else if (settle_frames_ > 0) {
         --settle_frames_;
         return;
     }
@@ -269,6 +315,16 @@ void FocusControl::Update(double sharpness) {
         return;
     }
 
+    if (state_ == State::kFine && ++samples_ < kFineSamples) {
+        sample_sum_ += sharpness;
+        return;
+    }
+    if (state_ == State::kFine) {
+        sharpness = (sample_sum_ + sharpness) / kFineSamples;
+        samples_ = 0;
+        sample_sum_ = 0.0;
+        fine_scores_.push_back({position_, sharpness});
+    }
     min_score_ = std::min(min_score_, sharpness);
     if (sharpness > best_score_) {
         best_score_ = sharpness;

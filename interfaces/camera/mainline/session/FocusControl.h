@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "convert/Image.h"
@@ -23,11 +24,12 @@ class FocusControl {
   public:
     // Frames skipped after moving the lens so the VCM settles and any
     // queued frame exposed at the previous focus position drains.
-    static constexpr int kSettleFrames = 2;
+    static constexpr int kSettleFrames = 3;
     static constexpr int kCoarseSteps = 10;
-    static constexpr int kFineSteps = 4;
-    static constexpr int kRescanCooldownFrames = 20;
-    static constexpr int kBlurConfirmFrames = 4;
+    static constexpr int kFineSteps = 6;
+    static constexpr int kFineSamples = 2;
+    static constexpr int kRescanCooldownFrames = 45;
+    static constexpr int kBlurConfirmFrames = 6;
 
     explicit FocusControl(ControlDevice* lens) : lens_(lens) {}
 
@@ -36,7 +38,13 @@ class FocusControl {
     // Applies AF mode / trigger from a request before capturing.
     void Prepare(const RequestSettings& settings);
     // Feeds the normalized center sharpness of the captured frame.
-    void Update(double sharpness);
+    // `frame_timestamp_ns` is its CLOCK_MONOTONIC time, 0 if unknown; frames
+    // exposed before the lens settled are not scored.
+    void Update(double sharpness, int64_t frame_timestamp_ns = 0);
+    void SetFrameDurationNs(int64_t ns) { frame_duration_ns_ = ns; }
+    // Hold AE/AWB still while scanning, so gain changes do not move the
+    // sharpness curve. Not on the first scan, AE may not have converged.
+    bool Freeze3A() const { return state_ != State::kIdle && scans_done_ > 0; }
 
     uint8_t af_state() const { return af_state_; }
     uint8_t lens_state() const { return lens_state_; }
@@ -74,6 +82,13 @@ class FocusControl {
     bool focused_ = false;
 
     int settle_frames_ = 0;
+    int samples_ = 0;
+    double sample_sum_ = 0.0;
+    int64_t move_time_ns_ = 0;
+    int64_t frame_duration_ns_ = 0;
+    int scans_done_ = 0;
+    double coarse_min_score_ = 0.0;
+    std::vector<std::pair<int32_t, double>> fine_scores_;
     std::vector<int32_t> scan_positions_;
     size_t scan_index_ = 0;
     int32_t best_pos_ = 0;

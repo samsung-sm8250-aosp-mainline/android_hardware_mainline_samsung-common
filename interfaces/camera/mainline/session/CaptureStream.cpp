@@ -113,12 +113,14 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
                   << target.denominator / std::max(target.numerator, 1u) << " fps";
     }
 
-    controls_.SetConstantFrameRate(settings.fps_range[0] == settings.fps_range[1]);
-    controls_.SetAeLock(settings.ae_lock);
-    controls_.SetAwbLock(settings.awb_lock);
-    isp_3a_.SetLocks(settings.ae_lock, settings.awb_lock);
-    isp_3a_.SetAeCompensation(settings.ae_compensation);
+    focus_control_.SetFrameDurationNs(interval_.ToNanoseconds());
     focus_control_.Prepare(settings);
+    const bool freeze_3a = focus_control_.Freeze3A();
+    controls_.SetConstantFrameRate(settings.fps_range[0] == settings.fps_range[1]);
+    controls_.SetAeLock(settings.ae_lock || freeze_3a);
+    controls_.SetAwbLock(settings.awb_lock || freeze_3a);
+    isp_3a_.SetLocks(settings.ae_lock || freeze_3a, settings.awb_lock || freeze_3a);
+    isp_3a_.SetAeCompensation(settings.ae_compensation);
     return {};
 }
 
@@ -147,7 +149,10 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns) 
         const bool converted = raw_ ? isp_.Process(*format_, *frame, isp_3a_.params(), image)
                                     : ConvertToI420(*format_, *frame, image);
         if (raw_ && converted) isp_3a_.Update(isp_.stats());
-        if (converted) focus_control_.Update(focus_control_.MeasureSharpnessInRegion(*image));
+        if (converted) {
+            focus_control_.Update(focus_control_.MeasureSharpnessInRegion(*image),
+                                  frame->timestamp_ns);
+        }
         int64_t timestamp = Now(CLOCK_BOOTTIME);
         if (frame->timestamp_ns > 0) {
             // V4L2 uses CLOCK_MONOTONIC, Android CLOCK_BOOTTIME.

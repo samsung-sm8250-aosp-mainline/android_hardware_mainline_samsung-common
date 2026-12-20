@@ -73,7 +73,7 @@ TEST(FocusControlTest, ConvergesToSharpnessPeak) {
         return 1.0 + 40.0 * std::exp(-dist * dist);
     };
 
-    for (int frame = 0; frame < 80; ++frame) {
+    for (int frame = 0; frame < 200; ++frame) {
         af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
         af.Update(sharpness_at(lens.pos(), kTrueFocus));
         if (af.af_state() == ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED) break;
@@ -85,7 +85,7 @@ TEST(FocusControlTest, ConvergesToSharpnessPeak) {
 
     // A sudden drop in sharpness should trigger a re-scan toward a new peak.
     constexpr int32_t kNewFocus = 900;
-    for (int frame = 0; frame < FocusControl::kRescanCooldownFrames + 80; ++frame) {
+    for (int frame = 0; frame < FocusControl::kRescanCooldownFrames + 200; ++frame) {
         af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
         af.Update(sharpness_at(lens.pos(), kNewFocus));
     }
@@ -105,7 +105,7 @@ TEST(FocusControlTest, AutoTriggerAndCancel) {
     EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN);
     EXPECT_EQ(af.lens_state(), ANDROID_LENS_STATE_MOVING);
 
-    for (int frame = 0; frame < 80; ++frame) {
+    for (int frame = 0; frame < 200; ++frame) {
         af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_AUTO));
         const double dist = static_cast<double>(lens.pos() - 620) / 100.0;
         af.Update(1.0 + 20.0 * std::exp(-dist * dist));
@@ -116,6 +116,33 @@ TEST(FocusControlTest, AutoTriggerAndCancel) {
 
     af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_AUTO, ANDROID_CONTROL_AF_TRIGGER_CANCEL));
     EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_INACTIVE);
+}
+
+
+TEST(FocusControlTest, FlatSceneDoesNotLock) {
+    FakeLensControl lens({205, 323, 1, 205});
+    FocusControl af(&lens);
+    af.Start();
+    for (int frame = 0; frame < 200; ++frame) {
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+        af.Update(1.0);
+        if (af.af_state() == ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED) break;
+    }
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED);
+}
+
+TEST(FocusControlTest, WeakEdgePeakDoesNotLock) {
+    FakeLensControl lens({205, 323, 1, 205});
+    FocusControl af(&lens);
+    af.Start();
+    for (int frame = 0; frame < 200; ++frame) {
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+        // Sharpness rising only 30% towards the far end stop.
+        af.Update(1.0 + 0.3 * (lens.pos() - 205) / 118.0);
+        if (af.af_state() == ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED) break;
+    }
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED);
+    EXPECT_EQ(lens.pos(), 323);
 }
 
 TEST(FocusControlTest, MeasureSharpnessPrefersDetail) {
