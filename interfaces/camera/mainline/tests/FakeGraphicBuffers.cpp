@@ -54,12 +54,13 @@ std::optional<YuvDestination> FakeGraphicBuffers::LockYuv(buffer_handle_t buffer
                           .c_step = 1};
 }
 
-std::optional<RgbaDestination> FakeGraphicBuffers::Lock(buffer_handle_t buffer, Size size) {
+std::optional<RgbaDestination> FakeGraphicBuffers::Lock(buffer_handle_t buffer, Size size, bool raw16) {
     std::lock_guard<std::mutex> lock(lock_);
     auto& memory = memory_[IdOf(buffer)];
-    memory.assign(static_cast<size_t>(size.width) * size.height * 4, 0xee);
+    const int stride = size.width * (raw16 ? 2 : 4);
+    memory.assign(static_cast<size_t>(stride) * size.height, 0xee);
     ++locked_;
-    return RgbaDestination{.data = memory.data(), .stride_bytes = size.width * 4};
+    return RgbaDestination{.data = memory.data(), .stride_bytes = stride};
 }
 
 void FakeGraphicBuffers::Unlock(buffer_handle_t /*buffer*/) {}

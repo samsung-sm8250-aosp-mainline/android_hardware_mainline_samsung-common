@@ -28,9 +28,9 @@ class GraphicBuffers {
 
     // Locks a YUV 4:2:0 buffer of `size` for CPU writes.
     virtual std::optional<YuvDestination> LockYuv(buffer_handle_t buffer, Size size) = 0;
-    // Locks an RGBA buffer, or a BLOB buffer (whose size is {bytes, 1}), for
+    // Locks an RGBA, RAW16 or BLOB buffer (whose size is {bytes, 1}) for
     // CPU writes.
-    virtual std::optional<RgbaDestination> Lock(buffer_handle_t buffer, Size size) = 0;
+    virtual std::optional<RgbaDestination> Lock(buffer_handle_t buffer, Size size, bool raw16 = false) = 0;
     virtual void Unlock(buffer_handle_t buffer) = 0;
 };
 

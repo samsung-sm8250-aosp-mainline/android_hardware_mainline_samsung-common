@@ -70,7 +70,7 @@ class GrallocBuffers : public GraphicBuffers {
         };
     }
 
-    std::optional<RgbaDestination> Lock(buffer_handle_t buffer, Size size) override {
+    std::optional<RgbaDestination> Lock(buffer_handle_t buffer, Size size, bool raw16) override {
         void* address = nullptr;
         const auto status = GraphicBufferMapper::get().lock(
                 buffer, kWriteUsage, ::android::Rect(size.width, size.height), &address);
@@ -78,11 +78,15 @@ class GrallocBuffers : public GraphicBuffers {
             LOG(ERROR) << "failed to lock a buffer: " << status;
             return std::nullopt;
         }
-        int32_t stride = size.width * 4;
+        int32_t stride = raw16 ? 0 : size.width * 4;
         std::vector<::android::ui::PlaneLayout> layouts;
         if (GraphicBufferMapper::get().getPlaneLayouts(buffer, &layouts) == ::android::OK &&
             !layouts.empty() && layouts[0].strideInBytes > 0) {
             stride = static_cast<int32_t>(layouts[0].strideInBytes);
+        }
+        if (raw16 && stride < size.width * 2) {
+            Unlock(buffer);
+            return std::nullopt;
         }
         return RgbaDestination{.data = static_cast<uint8_t*>(address), .stride_bytes = stride};
     }

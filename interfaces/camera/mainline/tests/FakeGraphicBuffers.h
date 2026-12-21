@@ -22,7 +22,7 @@ class FakeGraphicBuffers : public GraphicBuffers {
     buffer_handle_t Import(const ::aidl::android::hardware::common::NativeHandle& handle) override;
     void Free(buffer_handle_t buffer) override;
     std::optional<YuvDestination> LockYuv(buffer_handle_t buffer, Size size) override;
-    std::optional<RgbaDestination> Lock(buffer_handle_t buffer, Size size) override;
+    std::optional<RgbaDestination> Lock(buffer_handle_t buffer, Size size, bool raw16 = false) override;
     void Unlock(buffer_handle_t buffer) override;
 
     // Contents of the buffer with `id`.

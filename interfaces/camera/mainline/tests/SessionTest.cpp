@@ -5,6 +5,7 @@
 
 #include <linux/videodev2.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -208,11 +209,12 @@ class SessionTest : public ::testing::Test {
     void SetUp() override { Open(false); }
 
     // `flash`: give the camera a flash, acquired for the session.
-    void Open(bool prefer_rgb, std::shared_ptr<Flash> flash = nullptr) {
+    void Open(bool prefer_rgb, std::shared_ptr<Flash> flash = nullptr,
+              uint32_t format = V4L2_PIX_FMT_YUYV) {
         CameraCandidate candidate;
         candidate.key = "/sys/devices/test";
         candidate.info = FakeVideoDevice::UvcInfo("video0", candidate.key);
-        candidate.formats = {FakeVideoDevice::Format(V4L2_PIX_FMT_YUYV, kWidth, kHeight)};
+        candidate.formats = {FakeVideoDevice::Format(format, kWidth, kHeight)};
         candidate.prefer_rgb = prefer_rgb;
         description_ = CameraDescription::Create(candidate, flash ? flash->max_level() : 0);
         ASSERT_NE(description_, nullptr);
@@ -221,6 +223,12 @@ class SessionTest : public ::testing::Test {
         std::vector<uint8_t> frame;
         for (int i = 0; i < kWidth * kHeight / 2; ++i)
             frame.insert(frame.end(), {100, 50, 100, 200});
+        if (format == V4L2_PIX_FMT_SRGGB10) {
+            for (size_t i = 0; i < frame.size(); i += 2) {
+                frame[i] = 0;
+                frame[i + 1] = 2;
+            }
+        }
         stream_->frames = {frame};
 
         callback_ = ::ndk::SharedRefBase::make<FakeCallback>();
@@ -436,6 +444,39 @@ TEST_F(SessionTest, CaptureJpeg) {
     ASSERT_GT(trailer.blobSizeBytes, 0);
     EXPECT_EQ(contents[0], 0xff);
     EXPECT_EQ(contents[1], 0xd8);
+}
+
+TEST_F(SessionTest, RawBlackPatternAndNeutralPoint) {
+    ASSERT_TRUE(session_->close().isOk());
+    Open(false, nullptr, V4L2_PIX_FMT_SRGGB10);
+    std::vector<HalStream> hal;
+    ASSERT_TRUE(session_->configureStreams(
+            Config({MakeStream(0, kWidth, kHeight, PixelFormat::RAW16)}), &hal).isOk());
+    ASSERT_TRUE(Submit(Request(1, BufferList(Buffer(0, 1)))).isOk());
+    ASSERT_TRUE(callback_->WaitForResults(1));
+    const auto first = buffers_->Contents(1);
+    ASSERT_EQ(first.size(), static_cast<size_t>(kWidth * kHeight * 2));
+    EXPECT_EQ(first[1], 2);
+    const auto results = callback_->results();
+    ASSERT_TRUE(results[0].metadata.has_value());
+    const auto neutral = results[0].metadata->Find(ANDROID_SENSOR_NEUTRAL_COLOR_POINT);
+    ASSERT_TRUE(neutral.has_value());
+    ASSERT_EQ(neutral->count, 3u);
+    for (size_t i = 0; i < neutral->count; ++i) {
+        EXPECT_GT(neutral->data.r[i].numerator, 0);
+        EXPECT_GT(neutral->data.r[i].denominator, 0);
+    }
+
+    auto request = Request(2, BufferList(Buffer(0, 2)));
+    auto settings = Metadata::FromAidl(request.settings);
+    ASSERT_TRUE(settings.has_value());
+    settings->SetI32(ANDROID_SENSOR_TEST_PATTERN_MODE, ANDROID_SENSOR_TEST_PATTERN_MODE_BLACK);
+    request.settings = settings->ToAidl();
+    ASSERT_TRUE(Submit(std::move(request)).isOk());
+    ASSERT_TRUE(callback_->WaitForResults(2));
+    const auto black = buffers_->Contents(2);
+    ASSERT_EQ(black.size(), first.size());
+    EXPECT_TRUE(std::all_of(black.begin(), black.end(), [](uint8_t v) { return v == 0; }));
 }
 
 TEST_F(SessionTest, TestPatternBlack) {

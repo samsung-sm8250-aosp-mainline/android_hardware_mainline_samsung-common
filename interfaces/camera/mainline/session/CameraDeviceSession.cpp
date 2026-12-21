@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cerrno>
 #include <chrono>
@@ -498,7 +499,10 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
     Notify({shutter});
 
     // Camera privacy: every output of the request is black.
-    if (parsed.black) FillBlack(&frame_);
+    if (parsed.black) {
+        FillBlack(&frame_);
+        std::fill(raw_frame_.samples.begin(), raw_frame_.samples.end(), 0);
+    }
 
     const Rect region =
             ToCaptureCoordinates(parsed.region, description_->active_array(), capture_.size());
@@ -531,6 +535,17 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
     metadata.SetI64(ANDROID_SENSOR_FRAME_DURATION, sensor.frame_duration_ns);
     metadata.Set(ANDROID_COLOR_CORRECTION_GAINS,
                  std::vector<float>(std::begin(sensor.color_gains), std::end(sensor.color_gains)));
+    if (description_->has_raw()) {
+        const auto neutral = [](float gain) -> camera_metadata_rational_t {
+            if (!std::isfinite(gain) || gain <= 0.0f) return {1, 1};
+            return {10000, static_cast<int32_t>(std::lround(std::clamp(gain, 0.01f, 100.f) * 10000))};
+        };
+        metadata.Set(ANDROID_SENSOR_NEUTRAL_COLOR_POINT,
+                     std::vector<camera_metadata_rational_t>{
+                             neutral(sensor.color_gains[0]), {1, 1}, neutral(sensor.color_gains[3])});
+        metadata.SetFloat(ANDROID_LENS_APERTURE, description_->aperture());
+        metadata.SetFloat(ANDROID_LENS_FOCAL_LENGTH, description_->focal_length());
+    }
     SendResult(std::move(result), &metadata);
 }
 
@@ -580,10 +595,8 @@ bool CameraDeviceSession::WriteOutput(OutputBuffer& output, const I420Image& ima
         }
         case PixelFormat::RAW16:
             if (raw_frame_.size == size && !raw_frame_.samples.empty()) {
-                if (auto destination = buffers_->Lock(output.handle, size)) {
-                    const int32_t stride = destination->stride_bytes >= size.width * 2
-                                                   ? destination->stride_bytes
-                                                   : size.width * 2;
+                if (auto destination = buffers_->Lock(output.handle, size, true)) {
+                    const int32_t stride = destination->stride_bytes;
                     for (int32_t row = 0; row < size.height; ++row) {
                         memcpy(destination->data + static_cast<size_t>(row) * stride,
                                raw_frame_.samples.data() + static_cast<size_t>(row) * size.width,

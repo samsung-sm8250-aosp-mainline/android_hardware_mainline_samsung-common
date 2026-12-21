@@ -273,6 +273,7 @@ void CameraDescription::BuildCharacteristics() {
     m.Set(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, kRequestKeys);
     std::vector<int32_t> result_keys = kRequestKeys;
     result_keys.insert(result_keys.end(), kResultOnlyKeys.begin(), kResultOnlyKeys.end());
+    if (has_raw()) result_keys.push_back(ANDROID_SENSOR_NEUTRAL_COLOR_POINT);
     m.Set(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, result_keys);
 
     // android.scaler
@@ -349,6 +350,19 @@ void CameraDescription::BuildCharacteristics() {
                     : green_red_first ? ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG
                                       : ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG);
         }
+        // Nominal, unverified linear sRGB fallback until sensor calibration is available.
+        // DNG maps XYZ D65 to camera RGB and white-balanced RGB to XYZ D50.
+        m.SetU8(ANDROID_SENSOR_REFERENCE_ILLUMINANT1, ANDROID_SENSOR_REFERENCE_ILLUMINANT1_D65);
+        m.Set(ANDROID_SENSOR_COLOR_TRANSFORM1, std::vector<camera_metadata_rational_t>{
+                {3240454, 1000000}, {-1537139, 1000000}, {-498531, 1000000},
+                {-969266, 1000000}, {1876011, 1000000}, {41556, 1000000},
+                {55643, 1000000}, {-204026, 1000000}, {1057225, 1000000}});
+        m.Set(ANDROID_SENSOR_CALIBRATION_TRANSFORM1, std::vector<camera_metadata_rational_t>{
+                {1, 1}, {0, 1}, {0, 1}, {0, 1}, {1, 1}, {0, 1}, {0, 1}, {0, 1}, {1, 1}});
+        m.Set(ANDROID_SENSOR_FORWARD_MATRIX1, std::vector<camera_metadata_rational_t>{
+                {436075, 1000000}, {385065, 1000000}, {143080, 1000000},
+                {222505, 1000000}, {716879, 1000000}, {60616, 1000000},
+                {13932, 1000000}, {97105, 1000000}, {714173, 1000000}});
         m.SetI32(ANDROID_SENSOR_INFO_WHITE_LEVEL, white);
         m.Set(ANDROID_SENSOR_BLACK_LEVEL_PATTERN,
               std::vector<int32_t>{black, black, black, black});

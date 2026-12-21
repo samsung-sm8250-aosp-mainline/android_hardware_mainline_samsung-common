@@ -223,6 +223,17 @@ TEST(CameraDescriptionTest, RawCharacteristics) {
     EXPECT_EQ(m.GetU8(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT),
               ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB);
     EXPECT_EQ(m.GetI32(ANDROID_SENSOR_INFO_WHITE_LEVEL), 1023);
+    EXPECT_EQ(m.GetU8(ANDROID_SENSOR_REFERENCE_ILLUMINANT1),
+              ANDROID_SENSOR_REFERENCE_ILLUMINANT1_D65);
+    for (const auto tag : {ANDROID_SENSOR_COLOR_TRANSFORM1, ANDROID_SENSOR_CALIBRATION_TRANSFORM1,
+                           ANDROID_SENSOR_FORWARD_MATRIX1}) {
+        const auto matrix = m.Find(tag);
+        ASSERT_TRUE(matrix.has_value());
+        ASSERT_EQ(matrix->count, 9u);
+        for (size_t i = 0; i < matrix->count; ++i) EXPECT_GT(matrix->data.r[i].denominator, 0);
+    }
+    const auto keys = m.GetI32s(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS);
+    EXPECT_NE(std::find(keys.begin(), keys.end(), ANDROID_SENSOR_NEUTRAL_COLOR_POINT), keys.end());
     EXPECT_EQ(m.GetI32s(ANDROID_SENSOR_BLACK_LEVEL_PATTERN),
               (std::vector<int32_t>{64, 64, 64, 64}));
 
