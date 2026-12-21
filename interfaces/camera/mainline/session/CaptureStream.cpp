@@ -17,6 +17,8 @@
 
 #include "convert/FormatConverter.h"
 #include "device/CameraDescription.h"
+#include "isp/BayerFormat.h"
+#include "session/FlashControl.h"
 #include "v4l2/PixelFormats.h"
 
 namespace aidl::android::hardware::camera::mainline {
@@ -48,6 +50,29 @@ bool SameInterval(const Fraction& a, const Fraction& b) {
            static_cast<uint64_t>(b.numerator) * a.denominator;
 }
 
+void CopyRaw(const CaptureFormat& format, const CapturedFrame& frame, Size size, RawFrame* out) {
+    const auto bayer = GetBayerFormat(format.fourcc);
+    if (!bayer || frame.planes.size() != 1 || format.planes.size() != 1 ||
+        size.width <= 0 || size.height <= 0 || (size.width & 1) || (size.height & 1) ||
+        static_cast<uint32_t>(size.width) != format.width ||
+        static_cast<uint32_t>(size.height) != format.height) {
+        return;
+    }
+    const size_t row_bytes = bayer->RowBytes(format.width);
+    const size_t stride = std::max<size_t>(format.planes[0].bytes_per_line, row_bytes);
+    const auto& plane = frame.planes[0];
+    if (!plane.data || !row_bytes || plane.bytes_used < row_bytes ||
+        format.height - 1 > (plane.bytes_used - row_bytes) / stride) {
+        return;
+    }
+    out->samples.resize(static_cast<size_t>(format.width) * format.height);
+    for (size_t row = 0; row < format.height; ++row) {
+        UnpackBayerRow(*bayer, plane.data + row * stride, format.width,
+                       out->samples.data() + row * format.width);
+    }
+    out->size = size;
+}
+
 }  // namespace
 
 CaptureStream::CaptureStream(std::unique_ptr<VideoDevice> device,
@@ -72,14 +97,16 @@ void CaptureStream::Configure(const CaptureMode& mode) {
     mode_ = mode;
     frame_size_ = mode.size;
     format_.reset();
+    requested_interval_ = {};
     interval_ = {};
+    last_settings_ = {};
     raw_ = IsIspPixelFormat(mode.fourcc);
 }
 
 Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
     const Fraction target = ChooseFrameInterval(mode_.intervals, settings.fps_range[1]);
 
-    if (!device_->IsStreaming() || !SameInterval(target, interval_)) {
+    if (!device_->IsStreaming() || !SameInterval(target, requested_interval_)) {
         device_->StopStreaming();
         if (!format_.has_value()) {
             frame_size_ = mode_.size;
@@ -103,7 +130,8 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
         } else {
             LOG(DEBUG) << applied.error().message();
         }
-        interval_ = target;
+        requested_interval_ = target;
+        interval_ = applied.ok() && applied->ToNanoseconds() > 0 ? *applied : target;
         if (auto started = device_->StartStreaming(kPipelineMaxDepth); !started.ok()) {
             return started.error();
         }
@@ -111,9 +139,10 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
         focus_control_.Start();
         LOG(INFO) << device_->Info().name << ": capturing " << FourccToString(mode_.fourcc) << " "
                   << frame_size_.width << "x" << frame_size_.height << " at "
-                  << target.denominator / std::max(target.numerator, 1u) << " fps";
+                  << interval_.denominator / std::max(interval_.numerator, 1u) << " fps";
     }
 
+    still_capture_ = settings.still_capture;
     focus_control_.SetFrameDurationNs(interval_.ToNanoseconds());
     focus_control_.Prepare(settings);
     const bool freeze_3a = focus_control_.Freeze3A();
@@ -126,6 +155,10 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
 }
 
 Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, RawFrame* raw) {
+    if (raw != nullptr) {
+        raw->size = {};
+        raw->samples.clear();
+    }
     if (!format_.has_value() || !device_->IsStreaming()) {
         return Error(EINVAL) << device_->Info().name << ": not streaming";
     }
@@ -141,7 +174,8 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, 
             stale++ < kMaxStaleFrames) {
             // Let AE/AWB adapt to the lit flash while waiting out the
             // settle time, instead of metering only the pre-flash.
-            if (raw_ && isp_.Process(*format_, *frame, isp_3a_.params(), image)) {
+            if (raw_ && frame->timestamp_ns >= not_before_ns - FlashControl::kSettleNs &&
+                isp_.Process(*format_, *frame, isp_3a_.params(), image)) {
                 isp_3a_.Update(isp_.stats());
             }
             if (auto queued = device_->QueueFrame(frame->index); !queued.ok()) {
@@ -152,27 +186,14 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, 
             continue;
         }
 
-        const bool converted = raw_ ? isp_.Process(*format_, *frame, isp_3a_.params(), image)
-                                    : ConvertToI420(*format_, *frame, image);
-        if (converted && raw != nullptr && raw_) {
-            const auto bayer = GetBayerFormat(format_->fourcc);
-            if (bayer.has_value() && !frame->planes.empty() && !format_->planes.empty()) {
-                raw->size = frame_size_;
-                raw->samples.resize(static_cast<size_t>(frame_size_.width) * frame_size_.height);
-                const uint32_t stride = format_->planes[0].bytes_per_line;
-                for (int32_t row = 0; row < frame_size_.height; ++row) {
-                    UnpackBayerRow(
-                            *bayer, frame->planes[0].data + static_cast<size_t>(row) * stride,
-                            static_cast<uint32_t>(frame_size_.width),
-                            raw->samples.data() + static_cast<size_t>(row) * frame_size_.width);
-                }
-            } else {
-                raw->size = {};
-                raw->samples.clear();
-            }
-        }
-        if (raw_ && converted) isp_3a_.Update(isp_.stats());
+        const double still_gain = raw_ && still_capture_ ? isp_3a_.gain_factor() : 0.0;
+        const bool converted =
+                raw_ ? isp_.Process(*format_, *frame, isp_3a_.params(), image, still_gain)
+                     : ConvertToI420(*format_, *frame, image);
         if (converted) {
+            if (raw != nullptr && raw_) CopyRaw(*format_, *frame, frame_size_, raw);
+            last_settings_ = CurrentSettings();
+            if (raw_) isp_3a_.Update(isp_.stats());
             focus_control_.Update(focus_control_.MeasureSharpnessInRegion(*image),
                                   frame->timestamp_ns);
         }
@@ -195,8 +216,7 @@ void CaptureStream::Stop() {
     device_->StopStreaming();
 }
 
-
-SensorSettings CaptureStream::sensor_settings() const {
+SensorSettings CaptureStream::CurrentSettings() const {
     SensorSettings settings;
     settings.frame_duration_ns = interval_.ToNanoseconds();
     settings.exposure_time_ns =

@@ -93,14 +93,14 @@ std::vector<int32_t> FocusControl::BuildSweep(int32_t lo, int32_t hi, int steps)
 
 void FocusControl::MoveTo(int32_t pos) {
     pos = Quantize(pos);
-    move_time_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count();
     if (lens_ != nullptr && pos != position_) {
         if (lens_->SetControl(V4L2_CID_FOCUS_ABSOLUTE, pos)) position_ = pos;
     } else {
         position_ = pos;
     }
+    move_time_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
 }
 
 void FocusControl::BeginScan(bool active) {

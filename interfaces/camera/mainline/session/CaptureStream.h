@@ -69,7 +69,7 @@ class CaptureStream {
     // unpacked sensor samples of the same frame.
     ::android::base::Result<int64_t> Capture(I420Image* image, int64_t not_before_ns = 0,
                                              RawFrame* raw = nullptr);
-    SensorSettings sensor_settings() const;
+    SensorSettings sensor_settings() const { return last_settings_; }
 
     void Stop();
 
@@ -88,10 +88,14 @@ class CaptureStream {
     SoftIsp isp_;
     Isp3A isp_3a_;
     bool raw_ = false;
+    bool still_capture_ = false;
     // Differs from the mode's size when a pipeline stage scales.
     Size frame_size_;
     CaptureMode mode_;
     std::optional<CaptureFormat> format_;
+    SensorSettings CurrentSettings() const;
+    SensorSettings last_settings_;
+    Fraction requested_interval_;
     Fraction interval_;
 };
 
