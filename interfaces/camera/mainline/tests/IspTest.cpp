@@ -27,6 +27,7 @@ TEST(BayerFormatTest, Formats) {
     EXPECT_EQ(grbg->ColorAt(0, 1), BayerColor::kBlue);
     EXPECT_EQ(grbg->ColorAt(3, 3), BayerColor::kGreenBlue);
     EXPECT_EQ(grbg->RowBytes(8), 10u);
+    EXPECT_EQ(grbg->RowBytes(6), 10u);
 
     auto bggr = GetBayerFormat(V4L2_PIX_FMT_SBGGR8);
     ASSERT_TRUE(bggr.has_value());
@@ -133,6 +134,43 @@ TEST_F(SoftIspTest, Gray) {
     // Gray: neutral chroma.
     EXPECT_NEAR(image_.u()[0], 128, 2);
     EXPECT_NEAR(image_.v()[0], 128, 2);
+}
+
+TEST_F(SoftIspTest, StillHighlightRollOffDoesNotChangePreview) {
+    IspParams params;
+    params.digital_gain = 2.0;
+    Run(144, 144, 144, params);
+    const int preview = image_.y()[0];
+    CaptureFormat format{V4L2_PIX_FMT_SGRBG8, kWidth, kHeight, {{kWidth, kWidth * kHeight}}};
+    CapturedFrame frame;
+    frame.planes = {{data_.data(), data_.size()}};
+    ASSERT_TRUE(isp_.Process(format, frame, params, &image_, 2.0));
+    EXPECT_LT(image_.y()[0], preview);
+    EXPECT_NEAR(image_.u()[0], 128, 2);
+    EXPECT_NEAR(image_.v()[0], 128, 2);
+    ASSERT_TRUE(isp_.Process(format, frame, params, &image_));
+    EXPECT_EQ(image_.y()[0], preview);
+}
+
+TEST_F(SoftIspTest, HighGainSmoothsFlatAreasWithoutCrossingEdges) {
+    Run(64, 64, 64);
+    CaptureFormat format{V4L2_PIX_FMT_SGRBG8, kWidth, kHeight, {{kWidth, kWidth * kHeight}}};
+    CapturedFrame frame;
+    frame.planes = {{data_.data(), data_.size()}};
+    for (int y = 0; y < kHeight; ++y) {
+        for (int x = 0; x < kWidth; ++x) {
+            data_[y * kWidth + x] = x < kWidth / 2 ? 64 + (x % 4 < 2 ? 2 : -2) : 180;
+        }
+    }
+    ASSERT_TRUE(isp_.Process(format, frame, {}, &image_, 1.0));
+    const auto contrast = [this]() {
+        const auto* row = image_.y() + 8 * kWidth;
+        return std::abs(row[8] - row[10]);
+    };
+    const int before = contrast();
+    ASSERT_TRUE(isp_.Process(format, frame, {}, &image_, 8.0));
+    EXPECT_LT(contrast(), before);
+    EXPECT_GT(image_.y()[8 * kWidth + 35] - image_.y()[8 * kWidth + 29], 50);
 }
 
 TEST_F(SoftIspTest, WhiteBalanceGains) {

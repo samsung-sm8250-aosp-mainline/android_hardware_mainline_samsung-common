@@ -49,11 +49,11 @@ struct IspParams {
 //   1. black level, white balance and digital gain: one lookup table per
 //      Bayer colour, from the raw sample to sRGB gamma 8 bit, or to linear
 //      16 bit when a colour correction matrix is set;
-//   2. bilinear demosaicing to RGB, then the matrix in the linear domain
+//   2. demosaicing to RGB, then the matrix in the linear domain
 //      and gamma, when set;
 //   3. RGB to I420 (BT.601), with a little extra saturation when there is
 //      no colour correction matrix.
-// There is no lens shading correction, denoising or sharpening.
+// Positive still_gain enables edge-aware interpolation and spatial filtering.
 class SoftIsp {
   public:
     // Saturation applied to the chroma planes.
@@ -69,12 +69,12 @@ class SoftIsp {
     // Processes one frame of `format` (a Bayer format, see IsIspPixelFormat())
     // into `out`, and gathers its statistics. False if the frame is unusable.
     bool Process(const CaptureFormat& format, const CapturedFrame& frame, const IspParams& params,
-                 I420Image* out);
+                 I420Image* out, double still_gain = 0.0);
 
     const IspStats& stats() const { return stats_; }
 
   private:
-    void BuildLuts(const BayerFormat& bayer, const IspParams& params);
+    void BuildLuts(const BayerFormat& bayer, const IspParams& params, bool still);
 
     const std::optional<int> black_level_;
     const std::optional<std::array<double, 9>> ccm_;
@@ -86,6 +86,7 @@ class SoftIsp {
     std::array<std::vector<uint16_t>, 4> linear_luts_;
     std::optional<IspParams> lut_params_;
     int lut_bits_ = 0;
+    bool lut_still_ = false;
 
     std::vector<uint16_t> row_;
     std::vector<uint16_t> stats_row_;

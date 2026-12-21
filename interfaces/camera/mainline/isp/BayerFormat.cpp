@@ -39,9 +39,9 @@ uint32_t BayerFormat::RowBytes(uint32_t width) const {
         case BayerPacking::k16:
             return width * 2;
         case BayerPacking::kMipi10:
-            return (width * 5 + 3) / 4;
+            return ((width + 3) / 4) * 5;
         case BayerPacking::kMipi12:
-            return (width * 3 + 1) / 2;
+            return ((width + 1) / 2) * 3;
     }
     return 0;
 }

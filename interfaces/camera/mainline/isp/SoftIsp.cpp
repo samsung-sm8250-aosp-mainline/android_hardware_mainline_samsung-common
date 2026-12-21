@@ -48,9 +48,55 @@ int Reflect(int i, int n) {
     return i < 0 ? -i : i >= n ? 2 * n - 2 - i : i;
 }
 
-// Bilinear demosaic; with `ccm` (fixed point, x1024) the samples are linear
+double MapHighlight(double linear, bool still) {
+    if (!still || linear <= 0.8) return std::clamp(linear, 0.0, 1.0);
+    const double headroom = std::max(1.2 - linear, 0.0);
+    return 1.0 - 1.25 * headroom * headroom;
+}
+
+// Preserve a strong edge by interpolating green along its smoother axis.
+template <bool still, typename T>
+int Green(int left, int right, int up, int down) {
+    if constexpr (still) {
+        constexpr int threshold = sizeof(T) == 1 ? 12 : 3072;
+        const int dx = std::abs(left - right);
+        const int dy = std::abs(up - down);
+        if (dx > 2 * dy + threshold) return (up + down + 1) / 2;
+        if (dy > 2 * dx + threshold) return (left + right + 1) / 2;
+    }
+    return (left + right + up + down + 2) / 4;
+}
+
+// Keep the original previous row so the filter is independent of scan direction.
+void FilterPlane(uint8_t* pixels, int stride, int width, int height, int noise, bool sharpen) {
+    if (width < 3 || height < 3) return;
+    std::vector<uint8_t> previous(pixels, pixels + width);
+    for (int y = 1; y < height - 1; ++y) {
+        auto* row = pixels + static_cast<size_t>(y) * stride;
+        int left = row[0];
+        for (int x = 1; x < width - 1; ++x) {
+            const int center = row[x];
+            const int right = row[x + 1];
+            const int up = previous[x];
+            const int down = row[stride + x];
+            previous[x] = center;
+            const int average = (up + down + left + right + 2) / 4;
+            const int detail = center - average;
+            const int low = std::min({left, right, up, down});
+            const int high = std::max({left, right, up, down});
+            if (noise && high - low <= 2 * noise && std::abs(detail) <= noise) {
+                row[x] = (center + average + 1) / 2;
+            } else if (sharpen && std::abs(detail) >= 4 && center > low && center < high) {
+                row[x] = std::clamp(center + std::clamp(detail / 4, -4, 4), low, high);
+            }
+            left = center;
+        }
+    }
+}
+
+// With `ccm` (fixed point, x1024) the samples are linear
 // 16 bit and gamma is applied after the matrix.
-template <typename T>
+template <bool still, typename T>
 void Demosaic(const T* mosaic, int width, int height, const BayerFormat& format,
               const std::array<int32_t, 9>* ccm, uint8_t* argb) {
     const auto& gamma = GammaTable();
@@ -69,12 +115,12 @@ void Demosaic(const T* mosaic, int width, int height, const BayerFormat& format,
             switch (format.ColorAt(x, y)) {
                 case BayerColor::kRed:
                     rgb[0] = center;
-                    rgb[1] = (mid[left] + mid[right] + up[x] + down[x] + 2) >> 2;
+                    rgb[1] = Green<still, T>(mid[left], mid[right], up[x], down[x]);
                     rgb[2] = (up[left] + up[right] + down[left] + down[right] + 2) >> 2;
                     break;
                 case BayerColor::kBlue:
                     rgb[2] = center;
-                    rgb[1] = (mid[left] + mid[right] + up[x] + down[x] + 2) >> 2;
+                    rgb[1] = Green<still, T>(mid[left], mid[right], up[x], down[x]);
                     rgb[0] = (up[left] + up[right] + down[left] + down[right] + 2) >> 2;
                     break;
                 case BayerColor::kGreenRed:
@@ -112,8 +158,9 @@ void Demosaic(const T* mosaic, int width, int height, const BayerFormat& format,
 
 }  // namespace
 
-void SoftIsp::BuildLuts(const BayerFormat& bayer, const IspParams& params) {
-    if (lut_params_ == params && lut_bits_ == bayer.bits) return;
+void SoftIsp::BuildLuts(const BayerFormat& bayer, const IspParams& params, bool still) {
+    if (lut_params_ == params && lut_bits_ == bayer.bits && lut_still_ == still) return;
+    lut_still_ = still;
     const int size = 1 << bayer.bits;
     const int white = size - 1;
     const int black = std::clamp(black_level_.value_or(16 << (bayer.bits - 8)), 0, white - 1);
@@ -127,14 +174,14 @@ void SoftIsp::BuildLuts(const BayerFormat& bayer, const IspParams& params) {
             auto& lut = linear_luts_[color];
             lut.resize(size);
             for (int value = 0; value < size; ++value) {
-                const double linear = std::clamp((value - black) * scale, 0.0, 1.0);
+                const double linear = MapHighlight((value - black) * scale, still);
                 lut[value] = static_cast<uint16_t>(std::lround(linear * 65535.0));
             }
         } else {
             auto& lut = luts_[color];
             lut.resize(size);
             for (int value = 0; value < size; ++value) {
-                const double linear = std::clamp((value - black) * scale, 0.0, 1.0);
+                const double linear = MapHighlight((value - black) * scale, still);
                 lut[value] = gamma[static_cast<size_t>(linear * (gamma.size() - 1) + 0.5)];
             }
         }
@@ -144,7 +191,7 @@ void SoftIsp::BuildLuts(const BayerFormat& bayer, const IspParams& params) {
 }
 
 bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
-                      const IspParams& params, I420Image* out) {
+                      const IspParams& params, I420Image* out, double still_gain) {
     stats_ = {};
     const auto bayer = GetBayerFormat(format.fourcc);
     if (!bayer.has_value() || frame.error || frame.planes.size() != 1 ||
@@ -158,13 +205,14 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
     const uint32_t row_bytes = bayer->RowBytes(width);
     const uint32_t stride = std::max(format.planes[0].bytes_per_line, row_bytes);
     const size_t needed = static_cast<size_t>(stride) * (height - 1) + row_bytes;
-    if (frame.planes[0].bytes_used < needed) {
+    if (!frame.planes[0].data || frame.planes[0].bytes_used < needed) {
         LOG(DEBUG) << "dropping short raw frame " << frame.sequence << " ("
                    << frame.planes[0].bytes_used << " of " << needed << " bytes)";
         return false;
     }
 
-    BuildLuts(*bayer, params);
+    const bool still = still_gain > 0.0;
+    BuildLuts(*bayer, params, still);
     const int white = (1 << bayer->bits) - 1;
     const int black = std::clamp(black_level_.value_or(16 << (bayer->bits - 8)), 0, white - 1);
     const int clipped = static_cast<int>(white * kClipped);
@@ -280,25 +328,40 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
     }
 
     argb_.resize(static_cast<size_t>(width) * height * 4);
+    const int w = static_cast<int>(width);
+    const int h = static_cast<int>(height);
+    const auto demosaic = [&](const auto* pixels, const std::array<int32_t, 9>* matrix) {
+        if (still) {
+            Demosaic<true>(pixels, w, h, *bayer, matrix, argb_.data());
+        } else {
+            Demosaic<false>(pixels, w, h, *bayer, matrix, argb_.data());
+        }
+    };
     if (ccm_.has_value()) {
         std::array<int32_t, 9> fixed;
         for (size_t i = 0; i < fixed.size(); ++i) {
             fixed[i] = static_cast<int32_t>(std::lround((*ccm_)[i] * 1024.0));
         }
-        Demosaic(linear_mosaic_.data(), static_cast<int>(width), static_cast<int>(height), *bayer,
-                 &fixed, argb_.data());
+        demosaic(linear_mosaic_.data(), &fixed);
     } else {
-        DemosaicBilinear(mosaic_.data(), static_cast<int>(width), static_cast<int>(height), *bayer,
-                         argb_.data());
+        demosaic(mosaic_.data(), nullptr);
     }
 
-    const int w = static_cast<int>(width);
-    const int h = static_cast<int>(height);
     out->Resize(w, h);
     out->full_range = false;
     if (libyuv::ARGBToI420(argb_.data(), w * 4, out->y(), out->y_stride(), out->u(),
                            out->uv_stride(), out->v(), out->uv_stride(), w, h) != 0) {
         return false;
+    }
+
+    if (still) {
+        const int noise = static_cast<int>(std::clamp(std::log2(still_gain) * 3.0, 0.0, 12.0));
+        FilterPlane(out->y(), out->y_stride(), w, h, noise, still_gain < 2.0);
+        if (noise > 0) {
+            for (auto* plane : {out->u(), out->v()}) {
+                FilterPlane(plane, out->uv_stride(), w / 2, h / 2, noise + 4, false);
+            }
+        }
     }
 
     if (!ccm_.has_value()) {
@@ -320,7 +383,7 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
 
 void DemosaicBilinear(const uint8_t* mosaic, int width, int height, const BayerFormat& format,
                       uint8_t* argb) {
-    Demosaic(mosaic, width, height, format, nullptr, argb);
+    Demosaic<false>(mosaic, width, height, format, nullptr, argb);
 }
 
 }  // namespace aidl::android::hardware::camera::mainline
