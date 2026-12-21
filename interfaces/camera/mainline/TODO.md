@@ -66,7 +66,7 @@ Correctness first:
 Quality, mostly for the phones (CAMSS + software ISP):
 
 3. Software ISP: lens shading correction,
-   denoising / sharpening; multithreaded or NEON demosaicing (full
+   per-sensor noise tuning, multithreaded or NEON demosaicing (full
    resolution, e.g. 13 MP, is slow); flicker (50 / 60 Hz) aware exposure;
    advertise longer minimum frame durations for raw modes where processing
    is slower than the sensor.
@@ -76,10 +76,7 @@ Quality, mostly for the phones (CAMSS + software ISP):
    implemented; manual `ANDROID_LENS_FOCUS_DISTANCE` remains unimplemented.
 5. Exposure compensation (`AE_COMPENSATION_RANGE` is 0 now), through the
    ISP's AE target or V4L2 exposure controls.
-6. Flash: real flash current through the LED flash class strobe
-   (`flash_brightness`, `flash_timeout`, `flash_strobe`) timed to the
-   capture frame; auto flash decided from the ISP's exposure and gain rather
-   than preview brightness.
+6. Verify strobe timing against actual sensor exposure on hardware.
 7. Media pipelines: use scaling stages instead of passing sizes through.
 
 Larger features, deferred on purpose:
@@ -87,7 +84,7 @@ Larger features, deferred on purpose:
 8. Zero-copy capture (DMABUF) instead of MMAP buffers and CPU copies.
 9. FFmpeg for H.264 UVC cameras. Opt-in (it only builds for ARM64); ask the
    maintainer before adding it. libyuv / libjpeg-turbo handle MJPEG.
-10. RAW stream output (`RAW_SENSOR`) for raw sensors.
+10. Calibrate DNG colour matrices per sensor.
 11. Concurrent camera combinations (`getConcurrentCameraIds()` claims none).
 12. Manual sensor controls, only if aiming above hardware level `LIMITED`.
 

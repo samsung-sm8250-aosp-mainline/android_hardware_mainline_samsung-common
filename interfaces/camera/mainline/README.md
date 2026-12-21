@@ -224,7 +224,8 @@ Everything is derived from what the capture node offers:
   (30 fps above 1080p); sensor high-speed modes are not offered.
 * Raw Bayer sensors also offer one `RAW_SENSOR` stream at the largest raw
   size, with CFA, white/black level and nominal sensitivity/exposure
-  metadata. No colour calibration matrices are provided.
+  metadata. DNG uses nominal linear sRGB primaries and D65 until sensor
+  calibration is available.
 * Digital zoom up to 4x, center crop only.
 * Fixed focus, no manual sensor or post processing controls.
 * With a flash (see [Flash and torch](#flash-and-torch)): `FLASH_INFO_AVAILABLE`,
@@ -281,12 +282,14 @@ Raw Bayer capture modes are processed on the CPU, frame by frame:
    10 bit, as on most sensors), white balance and digital gain, and the sRGB
    gamma curve, in one lookup table per Bayer colour. With a per-device
    `ccm` the table is linear instead.
-2. Bilinear demosaicing, then the colour correction matrix in the linear
+2. Bilinear demosaicing with directional green interpolation for stills,
+   then the colour correction matrix in the linear
    domain and gamma, when `ccm` is set.
 3. RGB to I420 (BT.601), with 25% extra saturation when there is no colour
    correction matrix.
 
-There is no lens shading correction, denoising or sharpening. Statistics of
+Still captures soften highlights and apply gain-dependent noise reduction
+and sharpening. Lens shading remains uncorrected. Statistics of
 every frame (mean per colour, clipped samples, block luminance histogram)
 drive:
 
@@ -324,7 +327,7 @@ disables the LED's sysfs interface.
 * The torch (`setTorchMode()`, strength levels) works while the camera is
   closed, and becomes unavailable (and off) while it is open. Status changes
   are reported to the framework.
-* Still captures fire the hardware strobe (`flash_brightness`/
+* Still captures fire the hardware strobe (`flash_brightness` when available,
   `flash_timeout`/`flash_strobe`, or the V4L2 flash controls) for 400 ms
   when the driver exposes one, and capture a frame that started at least
   150 ms after it fired, while AE adapts to the lit frames. Without a
