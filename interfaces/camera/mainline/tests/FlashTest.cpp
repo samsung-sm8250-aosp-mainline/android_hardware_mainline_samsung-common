@@ -52,6 +52,29 @@ TEST_F(LedClassTest, SysfsLed) {
     EXPECT_EQ(Brightness("white:flash"), "0");
 }
 
+TEST_F(LedClassTest, FixedCurrentStrobeNeedsTimeout) {
+    AddLed("white:flash", "8");
+    const std::string dir = std::string(dir_.path) + "/white:flash/";
+    ASSERT_TRUE(::android::base::WriteStringToFile("0", dir + "flash_strobe"));
+    {
+        auto led = OpenSysfsFlashLed("white:flash", dir_.path);
+        ASSERT_TRUE(led.ok());
+        EXPECT_FALSE((*led)->HasStrobe());
+    }
+    ASSERT_TRUE(::android::base::WriteStringToFile("0", dir + "flash_timeout"));
+    auto led = OpenSysfsFlashLed("white:flash", dir_.path);
+    ASSERT_TRUE(led.ok());
+    ASSERT_TRUE((*led)->Strobe(400000).ok());
+    std::string value;
+    ASSERT_TRUE(::android::base::ReadFileToString(dir + "flash_timeout", &value));
+    EXPECT_EQ(value, "400000");
+    ASSERT_TRUE(::android::base::ReadFileToString(dir + "flash_strobe", &value));
+    EXPECT_EQ(value, "1");
+    ASSERT_TRUE((*led)->SetLevel(0).ok());
+    ASSERT_TRUE(::android::base::ReadFileToString(dir + "flash_strobe", &value));
+    EXPECT_EQ(value, "0");
+}
+
 TEST_F(LedClassTest, SysfsLedErrors) {
     AddLed("zero:flash", "0\n");
     EXPECT_FALSE(OpenSysfsFlashLed("zero:flash", dir_.path).ok());

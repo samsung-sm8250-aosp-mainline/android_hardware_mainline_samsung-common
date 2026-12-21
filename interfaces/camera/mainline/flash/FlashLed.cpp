@@ -37,11 +37,12 @@ using ::android::base::unique_fd;
 class SysfsFlashLed : public FlashLed {
   public:
     SysfsFlashLed(std::string name, std::string dir, int32_t max_level,
-                  int32_t max_flash_level = 0)
+                  int32_t max_flash_level, bool strobe)
         : name_(std::move(name)),
           dir_(std::move(dir)),
           max_level_(max_level),
-          max_flash_level_(max_flash_level) {}
+          max_flash_level_(max_flash_level),
+          strobe_(strobe) {}
 
     ~SysfsFlashLed() override { SetLevel(0); }
 
@@ -53,11 +54,13 @@ class SysfsFlashLed : public FlashLed {
         return WriteAttr("brightness", std::clamp(level, 0, max_level_));
     }
 
-    bool HasStrobe() const override { return max_flash_level_ > 0; }
+    bool HasStrobe() const override { return strobe_; }
 
     Result<void> Strobe(int32_t timeout_us) override {
         if (!HasStrobe()) return Error(ENOTSUP) << name_ << ": no flash strobe";
-        if (auto r = WriteAttr("flash_brightness", max_flash_level_); !r.ok()) return r;
+        if (max_flash_level_ > 0) {
+            if (auto r = WriteAttr("flash_brightness", max_flash_level_); !r.ok()) return r;
+        }
         if (auto r = WriteAttr("flash_timeout", timeout_us); !r.ok()) return r;
         return WriteAttr("flash_strobe", 1);
     }
@@ -78,6 +81,7 @@ class SysfsFlashLed : public FlashLed {
     const std::string dir_;
     const int32_t max_level_;
     const int32_t max_flash_level_;
+    const bool strobe_;
 };
 
 class V4l2FlashLed : public FlashLed {
@@ -122,8 +126,14 @@ class V4l2FlashLed : public FlashLed {
 
     Result<void> Strobe(int32_t timeout_us) override {
         if (!strobe_) return Error(ENOTSUP) << name_ << ": no flash strobe";
-        SetV4l2Control(fd_.get(), name_.c_str(), V4L2_CID_FLASH_TIMEOUT, timeout_us);
+        if (!SetV4l2Control(fd_.get(), name_.c_str(), V4L2_CID_FLASH_LED_MODE,
+                            V4L2_FLASH_LED_MODE_FLASH) ||
+            !SetV4l2Control(fd_.get(), name_.c_str(), V4L2_CID_FLASH_TIMEOUT, timeout_us)) {
+            SetLevel(0);
+            return Error(EIO) << name_ << ": failed to arm flash";
+        }
         if (!SetV4l2Control(fd_.get(), name_.c_str(), V4L2_CID_FLASH_STROBE, 1)) {
+            SetLevel(0);
             return Error(EIO) << name_ << ": failed to fire the flash strobe";
         }
         return {};
@@ -157,11 +167,14 @@ Result<std::unique_ptr<FlashLed>> OpenSysfsFlashLed(const std::string& name,
         return Error(EINVAL) << dir << ": invalid max_brightness \"" << *max << "\"";
     }
     int32_t max_flash_level = 0;
-    if (const auto flash_max = ReadSysfsString(dir + "/max_flash_brightness");
-        flash_max.has_value() && ReadSysfsString(dir + "/flash_strobe").has_value()) {
-        ::android::base::ParseInt(*flash_max, &max_flash_level, 0);
+    // Fixed-current LEDs can implement strobe_set without strobe_get or brightness_set.
+    bool strobe = access((dir + "/flash_strobe").c_str(), W_OK) == 0 &&
+                  access((dir + "/flash_timeout").c_str(), W_OK) == 0;
+    if (strobe && access((dir + "/flash_brightness").c_str(), F_OK) == 0) {
+        const auto flash_max = ReadSysfsString(dir + "/max_flash_brightness");
+        strobe = flash_max && ::android::base::ParseInt(*flash_max, &max_flash_level, 1);
     }
-    return std::make_unique<SysfsFlashLed>(name, dir, max_level, max_flash_level);
+    return std::make_unique<SysfsFlashLed>(name, dir, max_level, max_flash_level, strobe);
 }
 
 Result<std::unique_ptr<FlashLed>> OpenV4l2FlashLed(const std::string& devnode) {

@@ -438,29 +438,38 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
     }
 
     const RequestSettings parsed = ParseSettings(*request.settings, *description_);
-    const FlashControl::Plan flash = flash_control_.Begin(
-            parsed, std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count());
-    // A still-capture flash fires the hardware strobe when there is one;
-    // the pre-flash and torch stay at torch brightness. The frame is taken
-    // after the settle time, inside the strobe timeout.
-    constexpr int32_t kStrobeTimeoutUs = 400'000;
-    if (flash.lit && !flash.keep_lit && flash_ != nullptr && flash_->HasStrobe() &&
-        flash_->Strobe(kStrobeTimeoutUs)) {
-        flash_lit_ = true;
-    } else {
-        LightFlash(flash.lit);
-    }
+    FlashControl::Plan flash;
     const ::android::base::Result<int64_t> captured = [&]() -> ::android::base::Result<int64_t> {
-        if (auto prepared = capture_.Prepare(parsed); !prepared.ok()) return prepared.error();
+        if (auto prepared = capture_.Prepare(parsed); !prepared.ok()) {
+            LightFlash(false);
+            flash_control_.Unlit();
+            return prepared.error();
+        }
+        const auto now = []() -> int64_t {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        flash = flash_control_.Begin(parsed, now());
+        if (flash.lit && !flash.keep_lit && flash_ != nullptr && flash_->HasStrobe()) {
+            constexpr int32_t kStrobeTimeoutUs = 400'000;
+            LightFlash(false);
+            if (flash_->Strobe(kStrobeTimeoutUs)) {
+                flash_lit_ = true;
+            } else {
+                LightFlash(true);
+            }
+            // A queued pre-flash frame predates the change in intensity.
+            flash.not_before_ns = now() + FlashControl::kSettleNs;
+        } else {
+            LightFlash(flash.lit);
+        }
         const bool want_raw = std::any_of(request.outputs.begin(), request.outputs.end(),
                                           [](const OutputBuffer& output) {
                                               return output.stream.format == PixelFormat::RAW16;
                                           });
         return capture_.Capture(&frame_, flash.not_before_ns, want_raw ? &raw_frame_ : nullptr);
     }();
-    if (flash.lit && !flash.keep_lit) {
+    if (!captured.ok() || (flash.lit && !flash.keep_lit)) {
         // Fired for this frame only.
         LightFlash(false);
         flash_control_.Unlit();
