@@ -210,7 +210,7 @@ systemd) installs it to `/vendor/etc/hwdb.d/`.
 Everything is derived from what the capture node offers:
 
 * Output sizes are the capture sizes of all usable formats, plus 1920x1080,
-  1280x720, 640x480, 320x240 and 176x144 where they fit into the largest one.
+  1440x1080, 1280x720, 640x480, 320x240 and 176x144 where they fit into the largest one.
   Every output size is offered as `PRIVATE`, `YUV_420_888` and `JPEG`, with the
   shortest frame duration of the capture modes that contain it. An output is
   produced by center cropping a capture frame to its aspect ratio and scaling
