@@ -30,6 +30,10 @@ constexpr int kMaxStallingStreams = 1;
 // (ANDROID_REQUEST_PIPELINE_MAX_DEPTH).
 constexpr uint8_t kPipelineMaxDepth = 4;
 
+// Exposure compensation: +-3 EV in steps of 1/6 EV, fine enough for a slider.
+constexpr int32_t kAeCompensationStepsPerEv = 6;
+constexpr int32_t kMaxAeCompensation = 3 * kAeCompensationStepsPerEv;
+
 // Everything about a camera that is fixed once it is discovered, shared by
 // the camera device, its sessions and the request templates.
 class CameraDescription {
@@ -46,6 +50,8 @@ class CameraDescription {
     bool internal() const { return candidate_.internal; }
     bool has_flash() const { return flash_levels_ > 0; }
     bool has_focus() const { return candidate_.has_focus; }
+    // AE regions: only the software ISP's auto exposure can meter a spot.
+    bool has_metering() const { return has_metering_; }
     // The full field of view: ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE.
     Size active_array() const { return planner_.MaxSize(); }
     float max_zoom() const { return max_zoom_; }
@@ -70,6 +76,7 @@ class CameraDescription {
     const int32_t flash_levels_;
     StreamPlanner planner_;
     std::optional<CaptureMode> raw_mode_;
+    const bool has_metering_;
     float max_zoom_ = 1.0f;
     std::vector<std::array<int32_t, 2>> fps_ranges_;
     int32_t jpeg_max_size_ = 0;

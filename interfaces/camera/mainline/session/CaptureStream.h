@@ -60,6 +60,11 @@ class CaptureStream {
     // (e.g. the frame interval has to change).
     ::android::base::Result<void> Prepare(const RequestSettings& settings);
 
+    // For raw Bayer capture modes, what the next frames are needed for:
+    // `region` of the frame (see size()), and whether half the resolution is
+    // enough. The rest may be left out, which saves a lot of time.
+    void SetView(const Rect& region, bool half);
+
     // Waits for the next usable frame and converts it into `image`. Returns
     // its CLOCK_BOOTTIME timestamp. Frames the driver flags as corrupt or
     // that fail to decode are skipped, and so are frames that started before
@@ -70,6 +75,10 @@ class CaptureStream {
     ::android::base::Result<int64_t> Capture(I420Image* image, int64_t not_before_ns = 0,
                                              RawFrame* raw = nullptr);
     SensorSettings sensor_settings() const { return last_settings_; }
+    // Where `region` of the frame is in the last image.
+    Rect ToImage(const Rect& region) const;
+    // Whether auto exposure is done adapting, as far as known.
+    bool ae_converged() const { return !raw_ || isp_3a_.converged(); }
 
     void Stop();
 
@@ -88,11 +97,19 @@ class CaptureStream {
     SoftIsp isp_;
     Isp3A isp_3a_;
     bool raw_ = false;
+    IspOptions view_;
+    // The part of the frame in the last image, and its resolution there.
+    Rect image_region_;
+    int image_scale_ = 1;
+    std::array<float, 4> metering_region_ = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool ae_locked_ = false;
     bool still_capture_ = false;
     // Differs from the mode's size when a pipeline stage scales.
     Size frame_size_;
     CaptureMode mode_;
     std::optional<CaptureFormat> format_;
+    bool Convert(const CapturedFrame& frame, I420Image* image);
+    int64_t FrameDurationNs() const;
     SensorSettings CurrentSettings() const;
     SensorSettings last_settings_;
     Fraction requested_interval_;

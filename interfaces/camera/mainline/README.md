@@ -227,7 +227,9 @@ Everything is derived from what the capture node offers:
   metadata. DNG uses nominal linear sRGB primaries and D65 until sensor
   calibration is available.
 * Digital zoom up to 4x, center crop only.
-* Fixed focus, no manual sensor or post processing controls.
+* Autofocus with one AF region where the sensor has a lens (VCM), otherwise
+  fixed focus. One AE region with the software ISP. Exposure compensation of
+  +-3 EV in steps of 1/6 EV. No manual sensor or post processing controls.
 * With a flash (see [Flash and torch](#flash-and-torch)): `FLASH_INFO_AVAILABLE`,
   the AE modes `ON_AUTO_FLASH` and `ON_ALWAYS_FLASH`, and torch strength
   levels when the LEDs have more than one.
@@ -264,9 +266,13 @@ own thread:
 * AE and AWB locks use `V4L2_CID_3A_LOCK`, or freeze the automatic exposure /
   white balance by switching to manual mode with the current value. Power
   line frequency (antibanding) is set to automatic where the device offers it.
-  AE and AWB report converged (or locked); there is no precapture metering
-  or focus control. Cameras with a flash run a short precapture sequence, see
+  AE and AWB report converged (or locked), with the software ISP AE also
+  reports searching. Cameras with a flash run a short precapture sequence, see
   below.
+* Autofocus looks for the most contrast, first over the whole range of the
+  lens until it is past the peak, then around it. It waits for AE before it
+  compares frames and holds AE and AWB while it does. In continuous modes it
+  starts over when the scene changes.
 * The `BLACK` and `SOLID_COLOR` test patterns output black frames, JPEGs
   included (camera privacy mode); `SOLID_COLOR` ignores the requested color.
 * Timestamps are the driver's frame timestamps converted to
@@ -288,6 +294,11 @@ Raw Bayer capture modes are processed on the CPU, frame by frame:
 3. RGB to I420 (BT.601), with 25% extra saturation when there is no colour
    correction matrix.
 
+The frame is processed in strips on up to six threads. Only the part that is
+visible with the current zoom is processed, and with half the resolution (one
+pixel per 2x2 block) when no output of the request needs more, which is the
+usual case for preview. Statistics still come from the whole frame.
+
 Still captures soften highlights and apply gain-dependent noise reduction
 and sharpening. Lens shading remains uncorrected. Statistics of
 every frame (mean per colour, clipped samples, block luminance histogram)
@@ -295,11 +306,14 @@ drive:
 
 * auto white balance: gray world over unclipped blocks, clamped to the
   illuminant locus, smoothed;
-* auto exposure: towards the configured center-weighted luminance, with
-  highlight protection, with the sensor's `V4L2_CID_EXPOSURE`
+* auto exposure: towards the configured center-weighted luminance, or that of
+  the AE region, with highlight protection (which leaves at least half of the
+  target, and does not apply to an AE region), with the sensor's `V4L2_CID_EXPOSURE`
   first (within the current frame length, so the frame rate is kept), then
   `V4L2_CID_ANALOGUE_GAIN` (or `V4L2_CID_GAIN`, taking its minimum as 1x),
-  then up to 4x digital gain. It waits two frames after each change for it
+  then up to 4x digital gain. From 2x digital gain on, frames get longer
+  through `V4L2_CID_VBLANK`, down to the lower end of the AE target fps range.
+  Exposure compensation applies at once, also while AE is locked. It waits two frames after each change for it
   to show. Without such controls, only digital gain is used.
 
 AE and AWB locks freeze them. Capture modes are picked as for other cameras,

@@ -119,6 +119,104 @@ TEST(FocusControlTest, AutoTriggerAndCancel) {
 }
 
 
+// How sharp a scene is that is in focus at `peak`.
+double SharpnessAt(int32_t position, int32_t peak) {
+    const double distance = (position - peak) / 15.0;
+    return 1.0 + 20.0 * std::exp(-distance * distance);
+}
+
+TEST(FocusControlTest, TapScansOnce) {
+    FakeLensControl lens({205, 323, 1, 205});
+    FocusControl af(&lens);
+    af.Start();
+    for (int frame = 0; frame < 200; ++frame) {
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+        af.Update(SharpnessAt(lens.pos(), 230));
+    }
+    ASSERT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED);
+    ASSERT_NEAR(lens.pos(), 230, 5);
+
+    // The region arrives first, then the trigger.
+    RequestSettings tap = AfSettings(ANDROID_CONTROL_AF_MODE_AUTO);
+    tap.af_region = {0.1f, 0.1f, 0.2f, 0.2f};
+    af.Prepare(tap);
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_INACTIVE);
+    tap.af_trigger = ANDROID_CONTROL_AF_TRIGGER_START;
+    af.Prepare(tap);
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN);
+    int frames = 0;
+    for (; frames < 200 && af.af_state() == ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN; ++frames) {
+        // A repeated trigger does not start over.
+        tap.af_trigger = frames == 20 ? ANDROID_CONTROL_AF_TRIGGER_START
+                                      : ANDROID_CONTROL_AF_TRIGGER_IDLE;
+        af.Prepare(tap);
+        af.Update(SharpnessAt(lens.pos(), 290));
+    }
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED);
+    EXPECT_NEAR(lens.pos(), 290, 5);
+    EXPECT_LT(frames, 85);
+
+    // Back to continuous AF: stays, as the scene did not change.
+    const int32_t position = lens.pos();
+    for (int frame = 0; frame < 200; ++frame) {
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+        af.Update(SharpnessAt(lens.pos(), 290) / 3);
+        ASSERT_EQ(lens.pos(), position);
+    }
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED);
+}
+
+TEST(FocusControlTest, WaitsForExposure) {
+    FakeLensControl lens({205, 323, 1, 205});
+    FocusControl af(&lens);
+    af.Start();
+    af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+    for (int frame = 0; frame < FocusControl::kSettleFrames + 5; ++frame) {
+        af.Update(1.0, 0, /*exposure_settled=*/false);
+        EXPECT_FALSE(af.Freeze3A());
+    }
+    EXPECT_EQ(lens.pos(), 205);
+    af.Update(1.0, 0, /*exposure_settled=*/true);
+    EXPECT_TRUE(af.Freeze3A());
+    EXPECT_GT(lens.pos(), 205);
+
+    // But not forever.
+    FocusControl other(&lens);
+    other.Start();
+    other.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+    for (int frame = 0; frame < FocusControl::kSettleFrames + FocusControl::kMaxExposureFrames;
+         ++frame) {
+        other.Update(1.0, 0, /*exposure_settled=*/false);
+    }
+    EXPECT_FALSE(other.Freeze3A());
+    other.Update(1.0, 0, /*exposure_settled=*/false);
+    EXPECT_TRUE(other.Freeze3A());
+}
+
+TEST(FocusControlTest, RegionInZoomedImage) {
+    FakeLensControl lens({205, 323, 1, 205});
+    FocusControl af(&lens);
+    af.Start();
+    // Detail in the top left quarter only.
+    I420Image image;
+    image.Resize(64, 64);
+    std::fill_n(image.y(), image.y_stride() * 64, 128);
+    for (int row = 0; row < 32; ++row) {
+        for (int col = 0; col < 32; ++col) {
+            image.y()[row * image.y_stride() + col] = ((row / 2 + col / 2) & 1) ? 200 : 60;
+        }
+    }
+    RequestSettings settings = AfSettings(ANDROID_CONTROL_AF_MODE_AUTO);
+    settings.af_region = {0.27f, 0.27f, 0.45f, 0.45f};
+    af.Prepare(settings);
+    // The image shows the central half of the field of view.
+    const std::array<float, 4> view = {0.25f, 0.25f, 0.75f, 0.75f};
+    EXPECT_GT(af.MeasureSharpnessInRegion(image, view), 0.5);
+    settings.af_region = {0.55f, 0.55f, 0.7f, 0.7f};
+    af.Prepare(settings);
+    EXPECT_DOUBLE_EQ(af.MeasureSharpnessInRegion(image, view), 0.0);
+}
+
 TEST(FocusControlTest, FlatSceneDoesNotLock) {
     FakeLensControl lens({205, 323, 1, 205});
     FocusControl af(&lens);

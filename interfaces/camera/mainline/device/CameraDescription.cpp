@@ -134,7 +134,12 @@ CameraDescription::CameraDescription(const CameraCandidate& candidate, int32_t f
     : candidate_(candidate),
       flash_levels_(flash_levels),
       planner_(candidate.formats),
-      raw_mode_(planner_.RawMode()) {}
+      raw_mode_(planner_.RawMode()),
+      has_metering_(!candidate.formats.empty() &&
+                    std::all_of(candidate.formats.begin(), candidate.formats.end(),
+                                [](const auto& format) {
+                                    return IsIspPixelFormat(format.fourcc);
+                                })) {}
 
 void CameraDescription::BuildCharacteristics() {
     const Size array = planner_.MaxSize();
@@ -188,8 +193,10 @@ void CameraDescription::BuildCharacteristics() {
         fps_ranges.push_back(range[1]);
     }
     m.Set(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, fps_ranges);
-    m.Set(ANDROID_CONTROL_AE_COMPENSATION_RANGE, std::vector<int32_t>{-4, 4});
-    m.Set(ANDROID_CONTROL_AE_COMPENSATION_STEP, std::vector<camera_metadata_rational_t>{{1, 2}});
+    m.Set(ANDROID_CONTROL_AE_COMPENSATION_RANGE,
+          std::vector<int32_t>{-kMaxAeCompensation, kMaxAeCompensation});
+    m.Set(ANDROID_CONTROL_AE_COMPENSATION_STEP,
+          std::vector<camera_metadata_rational_t>{{1, kAeCompensationStepsPerEv}});
     m.SetU8(ANDROID_CONTROL_AE_LOCK_AVAILABLE, ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE);
     if (has_focus()) {
         m.Set(ANDROID_CONTROL_AF_AVAILABLE_MODES,
@@ -208,9 +215,9 @@ void CameraDescription::BuildCharacteristics() {
           std::vector<uint8_t>{ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF});
     m.Set(ANDROID_CONTROL_AWB_AVAILABLE_MODES, std::vector<uint8_t>{ANDROID_CONTROL_AWB_MODE_AUTO});
     m.SetU8(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE);
-    // Order is (AE, AWB, AF); only AF regions are honored.
+    // Order is (AE, AWB, AF).
     m.Set(ANDROID_CONTROL_MAX_REGIONS,
-          has_focus() ? std::vector<int32_t>{0, 0, 1} : std::vector<int32_t>{0, 0, 0});
+          std::vector<int32_t>{has_metering() ? 1 : 0, 0, has_focus() ? 1 : 0});
     m.Set(ANDROID_CONTROL_ZOOM_RATIO_RANGE, std::vector<float>{1.0f, max_zoom_});
 
     // android.edge, android.hotPixel, android.noiseReduction, android.shading

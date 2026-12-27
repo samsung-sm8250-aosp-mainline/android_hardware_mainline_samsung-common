@@ -66,6 +66,16 @@ PixelFormat EffectiveFormat(const device::Stream& stream, bool prefer_rgb) {
     return prefer_rgb && !encoder ? PixelFormat::RGBA_8888 : PixelFormat::YCBCR_420_888;
 }
 
+// Whether an output of `size` that shows `view` of the frame does not get any
+// sharper with more than half the resolution of the frame.
+bool HalfSuffices(PixelFormat format, Size size, const Rect& view) {
+    if (format == PixelFormat::BLOB) return false;
+    // Has its own copy of the frame.
+    if (format == PixelFormat::RAW16) return true;
+    const Rect crop = CenterCropToAspect(view, size);
+    return size.width <= crop.width / 2 && size.height <= crop.height / 2;
+}
+
 }  // namespace
 
 std::shared_ptr<CameraDeviceSession> CameraDeviceSession::Create(
@@ -471,6 +481,14 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
                                           [](const OutputBuffer& output) {
                                               return output.stream.format == PixelFormat::RAW16;
                                           });
+        const Rect view =
+                ToCaptureCoordinates(parsed.region, description_->active_array(), capture_.size());
+        const bool half = std::all_of(request.outputs.begin(), request.outputs.end(),
+                                      [&](const OutputBuffer& output) {
+                                          return HalfSuffices(output.stream.format,
+                                                              output.stream.size, view);
+                                      });
+        capture_.SetView(view, half);
         return capture_.Capture(&frame_, flash.not_before_ns, want_raw ? &raw_frame_ : nullptr);
     }();
     if (!captured.ok() || (flash.lit && !flash.keep_lit)) {
@@ -507,8 +525,8 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
         std::fill(raw_frame_.samples.begin(), raw_frame_.samples.end(), 0);
     }
 
-    const Rect region =
-            ToCaptureCoordinates(parsed.region, description_->active_array(), capture_.size());
+    const Rect region = capture_.ToImage(
+            ToCaptureCoordinates(parsed.region, description_->active_array(), capture_.size()));
     CaptureResult result;
     result.frameNumber = request.frame_number;
     result.inputBuffer.streamId = -1;
@@ -528,7 +546,10 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
     if (!errors.empty()) Notify(errors);
 
     Metadata metadata = BuildResult(*request.settings, parsed, timestamp, pipeline_depth);
-    metadata.SetU8(ANDROID_CONTROL_AE_STATE, flash.ae_state);
+    const bool searching =
+            flash.ae_state == ANDROID_CONTROL_AE_STATE_CONVERGED && !capture_.ae_converged();
+    metadata.SetU8(ANDROID_CONTROL_AE_STATE,
+                   searching ? ANDROID_CONTROL_AE_STATE_SEARCHING : flash.ae_state);
     metadata.SetU8(ANDROID_CONTROL_AF_STATE, capture_.af_state());
     metadata.SetU8(ANDROID_FLASH_STATE, flash.flash_state);
     metadata.SetU8(ANDROID_LENS_STATE, capture_.lens_state());

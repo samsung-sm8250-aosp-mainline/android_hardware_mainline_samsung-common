@@ -87,6 +87,7 @@ cc_library_static {
         "session/RequestSettings.cpp",
         "utils/Metadata.cpp",
         "utils/Sysfs.cpp",
+        "utils/WorkerPool.cpp",
         "v4l2/Controls.cpp",
         "v4l2/MediaDevice.cpp",
         "v4l2/PixelFormats.cpp",

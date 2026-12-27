@@ -101,13 +101,16 @@ void CaptureStream::Configure(const CaptureMode& mode) {
     interval_ = {};
     last_settings_ = {};
     raw_ = IsIspPixelFormat(mode.fourcc);
+    view_ = {};
+    image_region_ = {};
+    image_scale_ = 1;
 }
 
 Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
     const Fraction target = ChooseFrameInterval(mode_.intervals, settings.fps_range[1]);
 
     if (!device_->IsStreaming() || !SameInterval(target, requested_interval_)) {
-        device_->StopStreaming();
+        Stop();
         if (!format_.has_value()) {
             frame_size_ = mode_.size;
             if (pipeline_ != nullptr) {
@@ -135,7 +138,8 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
         if (auto started = device_->StartStreaming(kPipelineMaxDepth); !started.ok()) {
             return started.error();
         }
-        if (raw_) isp_3a_.Start();
+        // Only a sensor of its own has a frame length to change.
+        if (raw_) isp_3a_.Start(pipeline_ != nullptr ? mode_.size.height : 0);
         focus_control_.Start();
         LOG(INFO) << device_->Info().name << ": capturing " << FourccToString(mode_.fourcc) << " "
                   << frame_size_.width << "x" << frame_size_.height << " at "
@@ -143,15 +147,67 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
     }
 
     still_capture_ = settings.still_capture;
-    focus_control_.SetFrameDurationNs(interval_.ToNanoseconds());
+    focus_control_.SetFrameDurationNs(FrameDurationNs());
     focus_control_.Prepare(settings);
     const bool freeze_3a = focus_control_.Freeze3A();
+    ae_locked_ = settings.ae_lock || freeze_3a;
     controls_.SetConstantFrameRate(settings.fps_range[0] == settings.fps_range[1]);
-    controls_.SetAeLock(settings.ae_lock || freeze_3a);
+    controls_.SetAeLock(ae_locked_);
     controls_.SetAwbLock(settings.awb_lock || freeze_3a);
-    isp_3a_.SetLocks(settings.ae_lock || freeze_3a, settings.awb_lock || freeze_3a);
-    isp_3a_.SetAeCompensation(settings.ae_compensation);
+    if (raw_) {
+        const auto& spot = settings.ae_region;
+        const auto width = static_cast<float>(frame_size_.width);
+        const auto height = static_cast<float>(frame_size_.height);
+        view_.metering = {static_cast<int32_t>(spot[0] * width),
+                          static_cast<int32_t>(spot[1] * height),
+                          static_cast<int32_t>((spot[2] - spot[0]) * width),
+                          static_cast<int32_t>((spot[3] - spot[1]) * height)};
+        isp_3a_.SetSpotMetering(view_.metering.width > 0 && view_.metering.height > 0,
+                                spot != metering_region_);
+        metering_region_ = spot;
+        isp_3a_.SetLocks(ae_locked_, settings.awb_lock || freeze_3a);
+        // Down to the lowest frame rate that was asked for.
+        const double longest = settings.fps_range[0] > 0 ? 1e9 / settings.fps_range[0] : 0.0;
+        const auto shortest = static_cast<double>(interval_.ToNanoseconds());
+        isp_3a_.SetMaxFrameScale(shortest > 0.0 ? longest / shortest : 1.0);
+        isp_3a_.SetAeCompensation(static_cast<double>(settings.ae_compensation) /
+                                  kAeCompensationStepsPerEv);
+    }
     return {};
+}
+
+void CaptureStream::SetView(const Rect& region, bool half) {
+    view_.region = region;
+    view_.half = half;
+}
+
+Rect CaptureStream::ToImage(const Rect& region) const {
+    if (!raw_) return region;
+    Rect result = {(region.x - image_region_.x) / image_scale_,
+                   (region.y - image_region_.y) / image_scale_, region.width / image_scale_,
+                   region.height / image_scale_};
+    const Size size = {image_region_.width / image_scale_, image_region_.height / image_scale_};
+    result.width = std::clamp(result.width, 2, std::max(size.width, 2));
+    result.height = std::clamp(result.height, 2, std::max(size.height, 2));
+    result.x = std::clamp(result.x, 0, std::max(size.width - result.width, 0));
+    result.y = std::clamp(result.y, 0, std::max(size.height - result.height, 0));
+    return result;
+}
+
+bool CaptureStream::Convert(const CapturedFrame& frame, I420Image* image) {
+    if (!raw_) return ConvertToI420(*format_, frame, image);
+    IspOptions options = view_;
+    options.still_gain = still_capture_ ? isp_3a_.gain_factor() : 0.0;
+    if (!isp_.Process(*format_, frame, isp_3a_.params(), image, options)) return false;
+
+    const int scale = isp_.region().width / std::max(image->width(), 1);
+    // Stills are processed differently, and do not take part in AF.
+    if (!still_capture_ && (scale != image_scale_ || !(isp_.region() == image_region_))) {
+        focus_control_.Rebase(/*rescaled=*/scale != image_scale_);
+    }
+    image_scale_ = scale;
+    image_region_ = isp_.region();
+    return true;
 }
 
 Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, RawFrame* raw) {
@@ -175,7 +231,7 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, 
             // Let AE/AWB adapt to the lit flash while waiting out the
             // settle time, instead of metering only the pre-flash.
             if (raw_ && frame->timestamp_ns >= not_before_ns - FlashControl::kSettleNs &&
-                isp_.Process(*format_, *frame, isp_3a_.params(), image)) {
+                Convert(*frame, image)) {
                 isp_3a_.Update(isp_.stats());
             }
             if (auto queued = device_->QueueFrame(frame->index); !queued.ok()) {
@@ -186,16 +242,24 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, 
             continue;
         }
 
-        const double still_gain = raw_ && still_capture_ ? isp_3a_.gain_factor() : 0.0;
-        const bool converted =
-                raw_ ? isp_.Process(*format_, *frame, isp_3a_.params(), image, still_gain)
-                     : ConvertToI420(*format_, *frame, image);
+        const bool converted = Convert(*frame, image);
         if (converted) {
             if (raw != nullptr && raw_) CopyRaw(*format_, *frame, frame_size_, raw);
             last_settings_ = CurrentSettings();
             if (raw_) isp_3a_.Update(isp_.stats());
-            focus_control_.Update(focus_control_.MeasureSharpnessInRegion(*image),
-                                  frame->timestamp_ns);
+            if (!raw_) {
+                focus_control_.Update(focus_control_.MeasureSharpnessInRegion(*image),
+                                      frame->timestamp_ns);
+            } else if (!still_capture_) {
+                const auto width = static_cast<float>(frame_size_.width);
+                const auto height = static_cast<float>(frame_size_.height);
+                const std::array<float, 4> view = {
+                        image_region_.x / width, image_region_.y / height,
+                        (image_region_.x + image_region_.width) / width,
+                        (image_region_.y + image_region_.height) / height};
+                focus_control_.Update(focus_control_.MeasureSharpnessInRegion(*image, view),
+                                      frame->timestamp_ns, ae_locked_ || isp_3a_.converged());
+            }
         }
         int64_t timestamp = Now(CLOCK_BOOTTIME);
         if (frame->timestamp_ns > 0) {
@@ -213,12 +277,18 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, 
 }
 
 void CaptureStream::Stop() {
+    if (raw_ && device_->IsStreaming()) isp_3a_.Stop();
     device_->StopStreaming();
+}
+
+int64_t CaptureStream::FrameDurationNs() const {
+    const double scale = raw_ ? isp_3a_.frame_scale() : 1.0;
+    return static_cast<int64_t>(static_cast<double>(interval_.ToNanoseconds()) * scale);
 }
 
 SensorSettings CaptureStream::CurrentSettings() const {
     SensorSettings settings;
-    settings.frame_duration_ns = interval_.ToNanoseconds();
+    settings.frame_duration_ns = FrameDurationNs();
     settings.exposure_time_ns =
             static_cast<int64_t>(settings.frame_duration_ns * isp_3a_.exposure_fraction());
     settings.sensitivity =

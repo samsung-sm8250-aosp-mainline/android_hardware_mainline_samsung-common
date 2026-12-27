@@ -144,7 +144,7 @@ TEST_F(SoftIspTest, StillHighlightRollOffDoesNotChangePreview) {
     CaptureFormat format{V4L2_PIX_FMT_SGRBG8, kWidth, kHeight, {{kWidth, kWidth * kHeight}}};
     CapturedFrame frame;
     frame.planes = {{data_.data(), data_.size()}};
-    ASSERT_TRUE(isp_.Process(format, frame, params, &image_, 2.0));
+    ASSERT_TRUE(isp_.Process(format, frame, params, &image_, {.still_gain = 2.0}));
     EXPECT_LT(image_.y()[0], preview);
     EXPECT_NEAR(image_.u()[0], 128, 2);
     EXPECT_NEAR(image_.v()[0], 128, 2);
@@ -162,13 +162,13 @@ TEST_F(SoftIspTest, HighGainSmoothsFlatAreasWithoutCrossingEdges) {
             data_[y * kWidth + x] = x < kWidth / 2 ? 64 + (x % 4 < 2 ? 2 : -2) : 180;
         }
     }
-    ASSERT_TRUE(isp_.Process(format, frame, {}, &image_, 1.0));
+    ASSERT_TRUE(isp_.Process(format, frame, {}, &image_, {.still_gain = 1.0}));
     const auto contrast = [this]() {
         const auto* row = image_.y() + 8 * kWidth;
         return std::abs(row[8] - row[10]);
     };
     const int before = contrast();
-    ASSERT_TRUE(isp_.Process(format, frame, {}, &image_, 8.0));
+    ASSERT_TRUE(isp_.Process(format, frame, {}, &image_, {.still_gain = 8.0}));
     EXPECT_LT(contrast(), before);
     EXPECT_GT(image_.y()[8 * kWidth + 35] - image_.y()[8 * kWidth + 29], 50);
 }
@@ -238,6 +238,69 @@ TEST(SoftIspCcmTest, IdentitySkipsSaturation) {
     ASSERT_TRUE(corrected.Process(format, frame, {}, &corrected_image));
     EXPECT_LT(std::abs(corrected_image.v()[0] - 128), std::abs(plain_image.v()[0] - 128));
     EXPECT_NEAR(corrected_image.y()[0], plain_image.y()[0], 2);
+}
+
+// A frame whose left half is dark and whose right half is bright.
+class SoftIspViewTest : public ::testing::Test {
+  protected:
+    static constexpr int kSize = 64;
+
+    void SetUp() override {
+        for (int y = 0; y < kSize; ++y) {
+            for (int x = 0; x < kSize; ++x) data_[y * kSize + x] = x < kSize / 2 ? 30 : 120;
+        }
+        format_.fourcc = V4L2_PIX_FMT_SRGGB8;
+        format_.width = kSize;
+        format_.height = kSize;
+        format_.planes = {{kSize, kSize * kSize}};
+        frame_.planes = {{data_.data(), data_.size()}};
+    }
+
+    double Metered() const {
+        return isp_.stats().metering_weight *
+               (isp_.stats().red + 2 * isp_.stats().green + isp_.stats().blue) / 4;
+    }
+
+    std::vector<uint8_t> data_ = std::vector<uint8_t>(kSize * kSize);
+    CaptureFormat format_;
+    CapturedFrame frame_;
+    SoftIsp isp_{0};
+    I420Image image_;
+};
+
+TEST_F(SoftIspViewTest, Half) {
+    ASSERT_TRUE(isp_.Process(format_, frame_, {}, &image_));
+    const int dark = image_.y()[8 * kSize + 8];
+    const int bright = image_.y()[8 * kSize + 56];
+    const double red = isp_.stats().red;
+    IspOptions options;
+    options.half = true;
+    ASSERT_TRUE(isp_.Process(format_, frame_, {}, &image_, options));
+    EXPECT_EQ(image_.size(), (Size{kSize / 2, kSize / 2}));
+    EXPECT_NEAR(image_.y()[4 * kSize / 2 + 4], dark, 1);
+    EXPECT_NEAR(image_.y()[4 * kSize / 2 + 28], bright, 1);
+    EXPECT_DOUBLE_EQ(isp_.stats().red, red);
+}
+
+TEST_F(SoftIspViewTest, Region) {
+    IspOptions options;
+    options.region = {33, 10, 20, 20};
+    ASSERT_TRUE(isp_.Process(format_, frame_, {}, &image_, options));
+    // Whole blocks around it.
+    EXPECT_EQ(isp_.region(), (Rect{32, 8, 24, 24}));
+    EXPECT_EQ(image_.size(), (Size{24, 24}));
+    // AE looks at what is visible.
+    EXPECT_NEAR(Metered(), 120 / 255.0, 0.03);
+}
+
+TEST_F(SoftIspViewTest, SpotMetering) {
+    IspOptions options;
+    options.metering = {4, 4, 16, 16};
+    ASSERT_TRUE(isp_.Process(format_, frame_, {}, &image_, options));
+    EXPECT_NEAR(Metered(), 30 / 255.0, 0.04);
+    options.metering = {44, 40, 16, 16};
+    ASSERT_TRUE(isp_.Process(format_, frame_, {}, &image_, options));
+    EXPECT_NEAR(Metered(), 120 / 255.0, 0.03);
 }
 
 TEST(SoftIspBlackLevelTest, Applied) {
@@ -353,9 +416,118 @@ TEST_F(Isp3ATest, Locked) {
 
 TEST_F(Isp3ATest, HighlightProtection) {
     IspStats stats = Stats(Isp3A::kTargetLuminance / 4);
+    Step(stats);
+    const int32_t unprotected = exposure();
+    // Highlights hold the exposure back, but not down in the dark.
+    SetUp();
+    stats.highlight = 0.99;
+    Step(stats);
+    EXPECT_GT(exposure(), 100);
+    EXPECT_LT(exposure(), unprotected);
+
+    // Bright enough to see something: highlights win.
+    SetUp();
+    stats = Stats(Isp3A::kTargetLuminance / 1.8);
     stats.highlight = 0.99;
     Step(stats);
     EXPECT_EQ(exposure(), 100);
+}
+
+TEST_F(Isp3ATest, SpotIgnoresHighlights) {
+    isp_3a_.SetSpotMetering(/*spot=*/true, /*changed=*/true);
+    EXPECT_FALSE(isp_3a_.converged());
+    IspStats stats = Stats(Isp3A::kTargetLuminance / 1.8);
+    stats.highlight = 0.99;
+    Step(stats);
+    EXPECT_GT(exposure(), 100);
+}
+
+TEST_F(Isp3ATest, CompensationAppliesAtOnce) {
+    // Also with AE locked, as Android defines it.
+    isp_3a_.SetLocks(/*ae=*/true, /*awb=*/true);
+    isp_3a_.SetAeCompensation(1.0);
+    EXPECT_EQ(exposure(), 200);
+    isp_3a_.SetAeCompensation(1.0);
+    EXPECT_EQ(exposure(), 200);
+    isp_3a_.SetAeCompensation(-1.0);
+    EXPECT_EQ(exposure(), 50);
+    isp_3a_.SetAeCompensation(0.0);
+    EXPECT_EQ(exposure(), 100);
+}
+
+TEST_F(Isp3ATest, Converges) {
+    for (int i = 0; i < 40 && !isp_3a_.converged(); ++i) {
+        // A scene that reaches the target at three times the exposure.
+        isp_3a_.Update(Stats(Isp3A::kTargetLuminance * exposure() / 300.0));
+    }
+    EXPECT_TRUE(isp_3a_.converged());
+    EXPECT_NEAR(exposure(), 300, 45);
+}
+
+// A sensor whose exposure is limited by its frame length, like real ones.
+class FrameLengthSensor : public ControlDevice {
+  public:
+    bool HasControl(uint32_t id) override { return GetControlRange(id).has_value(); }
+    std::optional<int32_t> GetControl(uint32_t id) override {
+        if (id == V4L2_CID_VBLANK) return vblank;
+        if (id == V4L2_CID_EXPOSURE) return exposure;
+        if (id == V4L2_CID_ANALOGUE_GAIN) return gain;
+        return std::nullopt;
+    }
+    bool SetControl(uint32_t id, int32_t value) override {
+        if (id == V4L2_CID_VBLANK) {
+            vblank = value;
+            exposure = std::min(exposure, kHeight + vblank - 10);
+        } else if (id == V4L2_CID_EXPOSURE) {
+            EXPECT_LE(value, kHeight + vblank - 10);
+            exposure = value;
+        } else {
+            gain = value;
+        }
+        return true;
+    }
+    std::optional<ControlRange> GetControlRange(uint32_t id) override {
+        if (id == V4L2_CID_VBLANK) return ControlRange{100, 60000, 1, 100};
+        if (id == V4L2_CID_EXPOSURE) return ControlRange{4, kHeight + vblank - 10, 1, 100};
+        if (id == V4L2_CID_ANALOGUE_GAIN) return ControlRange{16, 128, 1, 16};
+        return std::nullopt;
+    }
+
+    static constexpr int32_t kHeight = 900;
+    int32_t vblank = 100;
+    int32_t exposure = 100;
+    int32_t gain = 16;
+};
+
+TEST(Isp3AFrameLengthTest, LongerFramesOnlyWhenAllowed) {
+    FrameLengthSensor sensor;
+    Isp3A isp_3a(&sensor);
+    isp_3a.Start(FrameLengthSensor::kHeight);
+    for (int i = 0; i < 60; ++i) isp_3a.Update(Stats(0.001));
+    EXPECT_EQ(sensor.vblank, 100);
+    EXPECT_EQ(sensor.exposure, 990);
+    EXPECT_EQ(sensor.gain, 128);
+
+    // From 30 down to 15 fps.
+    isp_3a.SetMaxFrameScale(2.0);
+    for (int i = 0; i < 60; ++i) isp_3a.Update(Stats(0.001));
+    EXPECT_EQ(sensor.vblank, 1100);
+    EXPECT_EQ(sensor.exposure, 1990);
+    EXPECT_DOUBLE_EQ(isp_3a.frame_scale(), 2.0);
+
+    // A fixed frame rate is back at once.
+    isp_3a.SetMaxFrameScale(1.0);
+    EXPECT_EQ(sensor.vblank, 100);
+    EXPECT_EQ(sensor.exposure, 990);
+    EXPECT_DOUBLE_EQ(isp_3a.frame_scale(), 1.0);
+
+    // And so it is with enough light.
+    isp_3a.SetMaxFrameScale(2.0);
+    for (int i = 0; i < 60; ++i) isp_3a.Update(Stats(0.001));
+    EXPECT_EQ(sensor.vblank, 1100);
+    for (int i = 0; i < 60; ++i) isp_3a.Update(Stats(0.9));
+    EXPECT_EQ(sensor.vblank, 100);
+    EXPECT_EQ(sensor.gain, 16);
 }
 
 TEST_F(Isp3ATest, CenterMetering) {

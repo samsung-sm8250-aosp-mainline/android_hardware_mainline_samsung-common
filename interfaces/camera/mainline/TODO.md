@@ -66,16 +66,15 @@ Correctness first:
 Quality, mostly for the phones (CAMSS + software ISP):
 
 3. Software ISP: lens shading correction,
-   per-sensor noise tuning, multithreaded or NEON demosaicing (full
-   resolution, e.g. 13 MP, is slow); flicker (50 / 60 Hz) aware exposure;
+   per-sensor noise tuning; flicker (50 / 60 Hz) aware exposure;
    advertise longer minimum frame durations for raw modes where processing
    is slower than the sensor.
 4. Autofocus: lens sub-devices (VCM) through ancillary links,
-   `V4L2_CID_FOCUS_ABSOLUTE`, contrast AF on center luma gradient, and
+   `V4L2_CID_FOCUS_ABSOLUTE`, contrast AF on center or AF region luma gradient, and
    AF_MODE_AUTO / AF_MODE_CONTINUOUS_{PICTURE,VIDEO} states and triggers are
    implemented; manual `ANDROID_LENS_FOCUS_DISTANCE` remains unimplemented.
-5. Exposure compensation (`AE_COMPENSATION_RANGE` is 0 now), through the
-   ISP's AE target or V4L2 exposure controls.
+5. Exposure compensation for cameras without the software ISP, through V4L2
+   exposure controls.
 6. Verify strobe timing against actual sensor exposure on hardware.
 7. Media pipelines: use scaling stages instead of passing sizes through.
 

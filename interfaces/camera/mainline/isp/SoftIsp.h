@@ -7,11 +7,13 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
 #include "convert/Image.h"
 #include "isp/BayerFormat.h"
+#include "utils/WorkerPool.h"
 #include "v4l2/VideoDevice.h"
 
 namespace aidl::android::hardware::camera::mainline {
@@ -30,7 +32,7 @@ struct IspStats {
     double awb_red = 0.0;
     double awb_green = 0.0;
     double awb_blue = 0.0;
-    // Center-weighted block luminance over the plain mean, for AE metering.
+    // Metered block luminance (see IspOptions) over the plain mean, for AE.
     double metering_weight = 1.0;
     // 97th percentile block luminance, for AE highlight protection.
     double highlight = 0.0;
@@ -45,6 +47,22 @@ struct IspParams {
     bool operator==(const IspParams&) const = default;
 };
 
+// How to process a frame. Rectangles are in pixels of the raw frame.
+struct IspOptions {
+    // Above 0 for still captures: enables edge-aware interpolation and spatial
+    // filtering for this total gain.
+    double still_gain = 0.0;
+    // Bin each 2x2 Bayer block to one pixel instead of interpolating: a
+    // quarter of the pixels, for outputs that are scaled down anyway.
+    bool half = false;
+    // The part of the frame to process; all of it when empty. It is widened to
+    // whole Bayer blocks, see SoftIsp::region(). Always whole in the statistics
+    // of colour, while AE meters what is visible.
+    Rect region = {};
+    // Spot for AE to meter; center-weighted over `region` when empty.
+    Rect metering = {};
+};
+
 // A minimal ISP on the CPU for sensors that only deliver raw Bayer data:
 //   1. black level, white balance and digital gain: one lookup table per
 //      Bayer colour, from the raw sample to sRGB gamma 8 bit, or to linear
@@ -53,7 +71,7 @@ struct IspParams {
 //      and gamma, when set;
 //   3. RGB to I420 (BT.601), with a little extra saturation when there is
 //      no colour correction matrix.
-// Positive still_gain enables edge-aware interpolation and spatial filtering.
+// The frame is processed in strips that fit the caches, on several cores.
 class SoftIsp {
   public:
     // Saturation applied to the chroma planes.
@@ -69,9 +87,11 @@ class SoftIsp {
     // Processes one frame of `format` (a Bayer format, see IsIspPixelFormat())
     // into `out`, and gathers its statistics. False if the frame is unusable.
     bool Process(const CaptureFormat& format, const CapturedFrame& frame, const IspParams& params,
-                 I420Image* out, double still_gain = 0.0);
+                 I420Image* out, const IspOptions& options = {});
 
     const IspStats& stats() const { return stats_; }
+    // The part of the raw frame the last output covers.
+    const Rect& region() const { return region_; }
 
   private:
     void BuildLuts(const BayerFormat& bayer, const IspParams& params, bool still);
@@ -88,13 +108,29 @@ class SoftIsp {
     int lut_bits_ = 0;
     bool lut_still_ = false;
 
-    std::vector<uint16_t> row_;
-    std::vector<uint16_t> stats_row_;
-    // The frame after the lookup tables, one sample per pixel.
-    std::vector<uint8_t> mosaic_;
-    std::vector<uint16_t> linear_mosaic_;
-    // Demosaiced, libyuv ARGB (B, G, R, A in memory).
-    std::vector<uint8_t> argb_;
+    // Where the raw samples of a frame are.
+    struct Source {
+        BayerFormat bayer;
+        const uint8_t* data;
+        uint32_t stride;
+        int width;
+        int height;
+        int black;
+        int white;
+    };
+
+    void GatherStats(const Source& source, const IspOptions& options);
+    template <typename T>
+    void ProcessFull(const Source& source, const std::array<std::vector<T>, 4>& luts,
+                     const std::array<int32_t, 9>* ccm, bool still, I420Image* out);
+    template <typename T>
+    void ProcessHalf(const Source& source, const std::array<std::vector<T>, 4>& luts,
+                     const std::array<int32_t, 9>* ccm, I420Image* out);
+    void FilterPlane(uint8_t* pixels, int stride, int width, int height, int noise, bool sharpen);
+
+    Rect region_;
+    // Started with the first frame.
+    std::unique_ptr<WorkerPool> pool_;
 };
 
 // Demosaics an 8 bit Bayer mosaic of even width and height (at least 2x2)

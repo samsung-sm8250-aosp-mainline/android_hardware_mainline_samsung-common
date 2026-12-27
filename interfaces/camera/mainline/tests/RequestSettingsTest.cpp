@@ -98,6 +98,40 @@ TEST(ParseSettingsTest, LocksAndTestPattern) {
     EXPECT_FALSE(ParseSettings(settings, *description).black);
 }
 
+void ExpectRegion(const std::array<float, 4>& actual, const std::array<float, 4>& expected) {
+    for (size_t i = 0; i < actual.size(); ++i) EXPECT_NEAR(actual[i], expected[i], 0.001) << i;
+}
+
+TEST(ParseSettingsTest, Regions) {
+    CameraCandidate candidate;
+    candidate.key = "/sys/devices/test";
+    FormatDescription format;
+    format.fourcc = V4L2_PIX_FMT_SGRBG10P;
+    format.sizes = {{4000, 3000, {{1, 30}}}};
+    candidate.formats = {format};
+    candidate.has_focus = true;
+    auto description = CameraDescription::Create(candidate);
+    ASSERT_NE(description, nullptr);
+
+    // Corners, not a size.
+    Metadata settings;
+    settings.Set(ANDROID_CONTROL_AF_REGIONS, std::vector<int32_t>{2000, 1500, 2400, 1800, 1000});
+    settings.Set(ANDROID_CONTROL_AE_REGIONS, std::vector<int32_t>{0, 0, 400, 300, 1000});
+    RequestSettings parsed = ParseSettings(settings, *description);
+    ExpectRegion(parsed.af_region, {0.5f, 0.5f, 0.6f, 0.6f});
+    ExpectRegion(parsed.ae_region, {0.0f, 0.0f, 0.1f, 0.1f});
+
+    // Relative to the zoomed field of view.
+    settings.SetFloat(ANDROID_CONTROL_ZOOM_RATIO, 2.0f);
+    parsed = ParseSettings(settings, *description);
+    ExpectRegion(parsed.af_region, {0.5f, 0.5f, 0.55f, 0.55f});
+    ExpectRegion(parsed.ae_region, {0.25f, 0.25f, 0.3f, 0.3f});
+
+    // Without weight there is no region.
+    settings.Set(ANDROID_CONTROL_AF_REGIONS, std::vector<int32_t>{0, 0, 0, 0, 0});
+    ExpectRegion(ParseSettings(settings, *description).af_region, {});
+}
+
 TEST(ToCaptureCoordinatesTest, Scales) {
     EXPECT_EQ(ToCaptureCoordinates({0, 0, 1920, 1080}, {1920, 1080}, {640, 480}),
               (Rect{0, 0, 640, 480}));

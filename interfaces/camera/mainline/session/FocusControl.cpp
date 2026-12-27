@@ -31,6 +31,12 @@ constexpr double kBlurDropRatio = 0.65;
 constexpr double kSharpJumpRatio = 1.60;
 // VCM settle time after a move, on top of one frame duration.
 constexpr int64_t kSettleNs = 40'000'000;
+// The same for moves of at most 1 / kSmallMoveDivisor of the range.
+constexpr int64_t kSmallMoveSettleNs = 25'000'000;
+constexpr int32_t kSmallMoveDivisor = 8;
+// The coarse scan stops when two positions in a row are this much less sharp
+// than the best one.
+constexpr double kPastPeakRatio = 0.85;
 
 }  // namespace
 
@@ -46,7 +52,8 @@ void FocusControl::Start() {
     locked_sharpness_ = 0.0;
     cooldown_frames_ = 0;
     blur_frames_ = 0;
-    scans_done_ = 0;
+    scoring_ = false;
+    exposure_frames_ = 0;
     samples_ = 0;
     sample_sum_ = 0.0;
     af_state_ = ANDROID_CONTROL_AF_STATE_INACTIVE;
@@ -93,6 +100,10 @@ std::vector<int32_t> FocusControl::BuildSweep(int32_t lo, int32_t hi, int steps)
 
 void FocusControl::MoveTo(int32_t pos) {
     pos = Quantize(pos);
+    const bool small = range_.has_value() &&
+                       std::abs(pos - position_) <=
+                               (range_->maximum - range_->minimum) / kSmallMoveDivisor;
+    settle_ns_ = small ? kSmallMoveSettleNs : kSettleNs;
     if (lens_ != nullptr && pos != position_) {
         if (lens_->SetControl(V4L2_CID_FOCUS_ABSOLUTE, pos)) position_ = pos;
     } else {
@@ -110,6 +121,10 @@ void FocusControl::BeginScan(bool active) {
 
     state_ = State::kCoarse;
     active_scan_ = active;
+    scan_region_ = af_region_;
+    scoring_ = false;
+    exposure_frames_ = 0;
+    last_score_ = 0.0;
     trigger_locked_ = false;
     scan_index_ = 1;
     best_pos_ = scan_positions_[0];
@@ -131,6 +146,10 @@ void FocusControl::BeginFineScan() {
     const int32_t lo = std::max(range_->minimum, best_pos_ - coarse_span);
     const int32_t hi = std::min(range_->maximum, best_pos_ + coarse_span);
     scan_positions_ = BuildSweep(lo, hi, kFineSteps);
+    // From the end the lens is closer to.
+    if (std::abs(position_ - hi) < std::abs(position_ - lo)) {
+        std::reverse(scan_positions_.begin(), scan_positions_.end());
+    }
     if (scan_positions_.size() <= 1) {
         FinishScan();
         return;
@@ -149,22 +168,43 @@ void FocusControl::BeginFineScan() {
 void FocusControl::LockResult() {
     state_ = State::kIdle;
     lens_state_ = ANDROID_LENS_STATE_STATIONARY;
-    cooldown_frames_ = kRescanCooldownFrames;
+    // There may be nothing to focus on: do not hunt all the time.
+    cooldown_frames_ = focused_ ? kRescanCooldownFrames : 2 * kRescanCooldownFrames;
     blur_frames_ = 0;
     if (active_scan_) {
         trigger_locked_ = true;
         af_state_ = focused_ ? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
                              : ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
     } else if (ContinuousMode()) {
-        af_state_ = focused_ ? ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED
-                             : ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED;
+        af_state_ = PassiveState();
     } else {
         af_state_ = ANDROID_CONTROL_AF_STATE_INACTIVE;
     }
 }
 
+uint8_t FocusControl::PassiveState() const {
+    return focused_ ? ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED
+                    : ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED;
+}
+
+bool FocusControl::PastPeak(double sharpness) const {
+    return best_score_ >= min_score_ * kPeakRatio && sharpness < best_score_ * kPastPeakRatio &&
+           last_score_ < best_score_ * kPastPeakRatio && last_score_ > 0.0 &&
+           best_pos_ < position_;
+}
+
+void FocusControl::Rebase(bool rescaled) {
+    if (state_ == State::kIdle) {
+        // Continuous AF takes a new reference when it looks again.
+        locked_sharpness_ = 0.0;
+        blur_frames_ = 0;
+        cooldown_frames_ = std::max(cooldown_frames_, kBlurConfirmFrames);
+    } else if (rescaled) {
+        BeginScan(active_scan_);
+    }
+}
+
 void FocusControl::FinishScan() {
-    ++scans_done_;
     const bool at_edge = best_pos_ <= range_->minimum || best_pos_ >= range_->maximum;
     const double ratio = at_edge ? kEdgePeakRatio : kPeakRatio;
     focused_ = coarse_min_score_ <= 0.0 || best_score_ >= coarse_min_score_ * ratio;
@@ -219,18 +259,20 @@ void FocusControl::Prepare(const RequestSettings& settings) {
     if (mode_ != prev_mode) {
         state_ = State::kIdle;
         trigger_locked_ = false;
-        if (mode_ == ANDROID_CONTROL_AF_MODE_AUTO) {
-            af_state_ = ANDROID_CONTROL_AF_STATE_INACTIVE;
-            lens_state_ = ANDROID_LENS_STATE_STATIONARY;
-        }
+        lens_state_ = ANDROID_LENS_STATE_STATIONARY;
+        af_state_ = ContinuousMode() && initial_scan_done_ ? PassiveState()
+                                                           : ANDROID_CONTROL_AF_STATE_INACTIVE;
     }
 
     const bool region_set = af_region_ != std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f};
-    if (region_changed && region_set && state_ == State::kIdle && !trigger_locked_ &&
-        (ContinuousMode() || mode_ == ANDROID_CONTROL_AF_MODE_AUTO)) {
-        // Touch-to-focus rescans even without a trigger or prior scan.
-        initial_scan_done_ = true;
-        BeginScan(/*active=*/mode_ == ANDROID_CONTROL_AF_MODE_AUTO);
+    if (region_changed) {
+        // What was measured before was elsewhere in the image.
+        Rebase(/*rescaled=*/false);
+        // In the other modes, only the trigger starts a scan.
+        if (region_set && ContinuousMode() && !trigger_locked_) {
+            initial_scan_done_ = true;
+            BeginScan(/*active=*/false);
+        }
     }
 
     if (ContinuousMode() && !initial_scan_done_ && state_ == State::kIdle && !trigger_locked_) {
@@ -241,14 +283,19 @@ void FocusControl::Prepare(const RequestSettings& settings) {
     switch (settings.af_trigger) {
         case ANDROID_CONTROL_AF_TRIGGER_START:
             if (mode_ == ANDROID_CONTROL_AF_MODE_AUTO) {
-                BeginScan(/*active=*/true);
+                // Let a scan of the same region finish.
+                if (state_ == State::kIdle || !active_scan_ || scan_region_ != af_region_) {
+                    initial_scan_done_ = true;
+                    BeginScan(/*active=*/true);
+                }
             } else if (ContinuousMode()) {
                 if (state_ != State::kIdle) {
                     active_scan_ = true;
                     af_state_ = ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN;
                 } else {
                     trigger_locked_ = true;
-                    af_state_ = ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
+                    af_state_ = focused_ ? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
+                                         : ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
                     lens_state_ = ANDROID_LENS_STATE_STATIONARY;
                 }
             }
@@ -264,7 +311,7 @@ void FocusControl::Prepare(const RequestSettings& settings) {
                 if (state_ != State::kIdle) {
                     af_state_ = ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
                 } else {
-                    af_state_ = ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED;
+                    af_state_ = PassiveState();
                     cooldown_frames_ = kRescanCooldownFrames;
                 }
             }
@@ -274,7 +321,7 @@ void FocusControl::Prepare(const RequestSettings& settings) {
     }
 }
 
-void FocusControl::Update(double sharpness, int64_t frame_timestamp_ns) {
+void FocusControl::Update(double sharpness, int64_t frame_timestamp_ns, bool exposure_settled) {
     if (!range_.has_value() || mode_ == ANDROID_CONTROL_AF_MODE_OFF) return;
 
     if (state_ == State::kIdle) {
@@ -283,7 +330,10 @@ void FocusControl::Update(double sharpness, int64_t frame_timestamp_ns) {
             --cooldown_frames_;
             return;
         }
-        if (locked_sharpness_ > 0.0) {
+        if (!exposure_settled) return;
+        if (locked_sharpness_ <= 0.0) {
+            locked_sharpness_ = sharpness;
+        } else {
             const bool changed = sharpness < locked_sharpness_ * kBlurDropRatio ||
                                  sharpness > locked_sharpness_ * kSharpJumpRatio;
             if (changed) {
@@ -303,10 +353,19 @@ void FocusControl::Update(double sharpness, int64_t frame_timestamp_ns) {
     if (frame_timestamp_ns > 0 && move_time_ns_ > 0) {
         // Frame timestamps are end-of-readout; the exposure started about
         // one frame duration earlier and must begin after the VCM settled.
-        if (frame_timestamp_ns < move_time_ns_ + kSettleNs + frame_duration_ns_) return;
+        if (frame_timestamp_ns < move_time_ns_ + settle_ns_ + frame_duration_ns_) return;
     } else if (settle_frames_ > 0) {
         --settle_frames_;
         return;
+    }
+
+    if (!scoring_) {
+        // Meter first, the scan then holds AE.
+        if (!exposure_settled && exposure_frames_ < kMaxExposureFrames) {
+            ++exposure_frames_;
+            return;
+        }
+        scoring_ = true;
     }
 
     if (state_ == State::kSettling) {
@@ -330,8 +389,10 @@ void FocusControl::Update(double sharpness, int64_t frame_timestamp_ns) {
         best_score_ = sharpness;
         best_pos_ = position_;
     }
+    const bool past_peak = state_ == State::kCoarse && PastPeak(sharpness);
+    last_score_ = sharpness;
 
-    if (scan_index_ < scan_positions_.size()) {
+    if (!past_peak && scan_index_ < scan_positions_.size()) {
         MoveTo(scan_positions_[scan_index_++]);
         settle_frames_ = kSettleFrames;
         return;
@@ -348,11 +409,19 @@ double FocusControl::MeasureSharpness(const I420Image& image) {
     return MeasureSharpnessWindow(image, 0.25f, 0.25f, 0.75f, 0.75f);
 }
 
-double FocusControl::MeasureSharpnessInRegion(const I420Image& image) const {
-    if (af_region_[2] <= af_region_[0] || af_region_[3] <= af_region_[1])
-        return MeasureSharpness(image);
-    return MeasureSharpnessWindow(image, af_region_[0], af_region_[1], af_region_[2],
-                                  af_region_[3]);
+double FocusControl::MeasureSharpnessInRegion(const I420Image& image,
+                                              const std::array<float, 4>& view) const {
+    const float width = view[2] - view[0];
+    const float height = view[3] - view[1];
+    if (width <= 0.0f || height <= 0.0f) return MeasureSharpness(image);
+    const std::array<float, 4> window = {
+            std::clamp((af_region_[0] - view[0]) / width, 0.0f, 1.0f),
+            std::clamp((af_region_[1] - view[1]) / height, 0.0f, 1.0f),
+            std::clamp((af_region_[2] - view[0]) / width, 0.0f, 1.0f),
+            std::clamp((af_region_[3] - view[1]) / height, 0.0f, 1.0f)};
+    // No region, or one that is out of view.
+    if (window[2] <= window[0] || window[3] <= window[1]) return MeasureSharpness(image);
+    return MeasureSharpnessWindow(image, window[0], window[1], window[2], window[3]);
 }
 
 double FocusControl::MeasureSharpnessWindow(const I420Image& image, float fx0, float fy0,

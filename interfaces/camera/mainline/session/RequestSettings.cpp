@@ -23,6 +23,26 @@ Rect Centered(Size array, int32_t width, int32_t height) {
     return {(array.width - width) / 2, (array.height - height) / 2, width, height};
 }
 
+// The first metering region of `tag`, as fractions of the active array. Its
+// coordinates are relative to the zoomed field of view, `zoom`, if the zoom
+// ratio is used.
+std::array<float, 4> ParseRegion(const Metadata& settings, uint32_t tag, Size array,
+                                 const Rect& zoom) {
+    // x0, y0, x1, y1 (exclusive), weight; weight 0 = none.
+    const auto regions = settings.GetI32s(tag);
+    if (regions.size() < 5 || regions[4] <= 0 || array.width <= 0 || array.height <= 0) return {};
+    const auto map = [](int32_t value, int32_t size, int32_t start, int32_t length) {
+        const float fraction = std::clamp(static_cast<float>(value) / size, 0.0f, 1.0f);
+        return (start + fraction * length) / size;
+    };
+    const std::array<float, 4> region = {map(regions[0], array.width, zoom.x, zoom.width),
+                                         map(regions[1], array.height, zoom.y, zoom.height),
+                                         map(regions[2], array.width, zoom.x, zoom.width),
+                                         map(regions[3], array.height, zoom.y, zoom.height)};
+    if (region[2] <= region[0] || region[3] <= region[1]) return {};
+    return region;
+}
+
 }  // namespace
 
 RequestSettings ParseSettings(const Metadata& settings, const CameraDescription& description) {
@@ -38,7 +58,8 @@ RequestSettings ParseSettings(const Metadata& settings, const CameraDescription&
     }
 
     parsed.ae_compensation = std::clamp(
-            settings.GetI32(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION).value_or(0), -4, 4);
+            settings.GetI32(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION).value_or(0),
+            -kMaxAeCompensation, kMaxAeCompensation);
     parsed.ae_lock = settings.GetU8(ANDROID_CONTROL_AE_LOCK) == ANDROID_CONTROL_AE_LOCK_ON;
     parsed.awb_lock = settings.GetU8(ANDROID_CONTROL_AWB_LOCK) == ANDROID_CONTROL_AWB_LOCK_ON;
 
@@ -70,21 +91,6 @@ RequestSettings ParseSettings(const Metadata& settings, const CameraDescription&
     }
     parsed.af_trigger = settings.GetU8(ANDROID_CONTROL_AF_TRIGGER)
                                 .value_or(ANDROID_CONTROL_AF_TRIGGER_IDLE);
-    {
-        const Size array = description.active_array();
-        const auto regions = settings.GetI32s(ANDROID_CONTROL_AF_REGIONS);
-        // Region: x, y, width, height, weight; zero = none.
-        if (regions.size() >= 5 && regions[2] > 0 && regions[3] > 0 && regions[4] > 0 &&
-            array.width > 0 && array.height > 0) {
-            parsed.af_region = {
-                    std::clamp(static_cast<float>(regions[0]) / array.width, 0.0f, 1.0f),
-                    std::clamp(static_cast<float>(regions[1]) / array.height, 0.0f, 1.0f),
-                    std::clamp(static_cast<float>(regions[0] + regions[2]) / array.width, 0.0f,
-                               1.0f),
-                    std::clamp(static_cast<float>(regions[1] + regions[3]) / array.height, 0.0f,
-                               1.0f)};
-        }
-    }
 
     const auto pattern = settings.GetI32(ANDROID_SENSOR_TEST_PATTERN_MODE);
     parsed.black = pattern == ANDROID_SENSOR_TEST_PATTERN_MODE_SOLID_COLOR ||
@@ -94,10 +100,19 @@ RequestSettings ParseSettings(const Metadata& settings, const CameraDescription&
     const float max_zoom = description.max_zoom();
     const float zoom = std::clamp(settings.GetFloat(ANDROID_CONTROL_ZOOM_RATIO).value_or(1.0f),
                                   1.0f, max_zoom);
-    if (zoom > 1.0f + kZoomEpsilon) {
+    const bool zoomed = zoom > 1.0f + kZoomEpsilon;
+    const Rect view = zoomed ? Centered(array, static_cast<int32_t>(array.width / zoom),
+                                        static_cast<int32_t>(array.height / zoom))
+                             : Rect{0, 0, array.width, array.height};
+    if (description.has_focus()) {
+        parsed.af_region = ParseRegion(settings, ANDROID_CONTROL_AF_REGIONS, array, view);
+    }
+    if (description.has_metering()) {
+        parsed.ae_region = ParseRegion(settings, ANDROID_CONTROL_AE_REGIONS, array, view);
+    }
+    if (zoomed) {
         // Zoom ratio takes over; the crop region then stays the full array.
-        parsed.region = Centered(array, static_cast<int32_t>(array.width / zoom),
-                                 static_cast<int32_t>(array.height / zoom));
+        parsed.region = view;
         parsed.result_crop_region = {0, 0, array.width, array.height};
         parsed.result_zoom_ratio = zoom;
         return parsed;

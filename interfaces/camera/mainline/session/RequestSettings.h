@@ -20,6 +20,7 @@ struct RequestSettings {
     // AE target fps range, validated against the available ranges.
     std::array<int32_t, 2> fps_range = {0, 0};
     bool ae_lock = false;
+    // In steps of 1 / kAeCompensationStepsPerEv.
     int32_t ae_compensation = 0;
     bool awb_lock = false;
     // BLACK or SOLID_COLOR test pattern: output black frames.
@@ -36,8 +37,10 @@ struct RequestSettings {
     // Autofocus: ANDROID_CONTROL_AF_MODE, ANDROID_CONTROL_AF_TRIGGER.
     uint8_t af_mode = 0;
     uint8_t af_trigger = 0;
-    // AF region fractions (x0,y0,x1,y1); empty = center.
+    // AF and AE regions as fractions (x0,y0,x1,y1) of the whole field of view,
+    // whatever the zoom; empty = center.
     std::array<float, 4> af_region = {0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> ae_region = {0.0f, 0.0f, 0.0f, 0.0f};
 
     // Field of view to output, in active array coordinates.
     Rect region;

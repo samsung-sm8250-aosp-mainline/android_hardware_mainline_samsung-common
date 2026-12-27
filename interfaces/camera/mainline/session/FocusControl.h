@@ -26,10 +26,12 @@ class FocusControl {
     // queued frame exposed at the previous focus position drains.
     static constexpr int kSettleFrames = 3;
     static constexpr int kCoarseSteps = 10;
-    static constexpr int kFineSteps = 6;
+    static constexpr int kFineSteps = 4;
     static constexpr int kFineSamples = 2;
     static constexpr int kRescanCooldownFrames = 45;
     static constexpr int kBlurConfirmFrames = 6;
+    // Longest wait for AE before a scan.
+    static constexpr int kMaxExposureFrames = 12;
 
     explicit FocusControl(ControlDevice* lens) : lens_(lens) {}
 
@@ -39,19 +41,27 @@ class FocusControl {
     void Prepare(const RequestSettings& settings);
     // Feeds the normalized center sharpness of the captured frame.
     // `frame_timestamp_ns` is its CLOCK_MONOTONIC time, 0 if unknown; frames
-    // exposed before the lens settled are not scored.
-    void Update(double sharpness, int64_t frame_timestamp_ns = 0);
+    // exposed before the lens settled are not scored. `exposure_settled` is
+    // false while AE is still adapting, which changes the sharpness as well.
+    void Update(double sharpness, int64_t frame_timestamp_ns = 0, bool exposure_settled = true);
+    // The following frames are not comparable with those so far: they show
+    // another field of view or, with `rescaled`, have another resolution.
+    void Rebase(bool rescaled);
     void SetFrameDurationNs(int64_t ns) { frame_duration_ns_ = ns; }
-    // Hold AE/AWB still while scanning, so gain changes do not move the
-    // sharpness curve. Not on the first scan, AE may not have converged.
-    bool Freeze3A() const { return state_ != State::kIdle && scans_done_ > 0; }
+    // Hold AE/AWB still once a scan compares frames, so that gain changes do
+    // not move the sharpness curve.
+    bool Freeze3A() const { return state_ != State::kIdle && scoring_; }
 
     uint8_t af_state() const { return af_state_; }
     uint8_t lens_state() const { return lens_state_; }
 
     // Normalized gradient energy in the central 50% of the Y plane.
     static double MeasureSharpness(const I420Image& image);
-    double MeasureSharpnessInRegion(const I420Image& image) const;
+    // The same in the AF region, if any. `view` is the part of the whole field
+    // of view that the image shows, as fractions like the region.
+    double MeasureSharpnessInRegion(
+            const I420Image& image,
+            const std::array<float, 4>& view = {0.0f, 0.0f, 1.0f, 1.0f}) const;
 
   private:
     enum class State { kIdle, kCoarse, kFine, kSettling };
@@ -66,6 +76,9 @@ class FocusControl {
     void FinishScan();
     void LockResult();
     void MoveTo(int32_t pos);
+    // Whether the coarse scan is clearly past the sharpest position.
+    bool PastPeak(double sharpness) const;
+    uint8_t PassiveState() const;
 
     ControlDevice* const lens_;
     std::optional<ControlRange> range_;
@@ -74,6 +87,8 @@ class FocusControl {
     State state_ = State::kIdle;
     uint8_t mode_ = 0;
     std::array<float, 4> af_region_ = {0.0f, 0.0f, 0.0f, 0.0f};
+    // The region the last scan was for.
+    std::array<float, 4> scan_region_ = {0.0f, 0.0f, 0.0f, 0.0f};
     uint8_t af_state_ = 0;
     uint8_t lens_state_ = 0;
     bool active_scan_ = false;
@@ -85,8 +100,11 @@ class FocusControl {
     int samples_ = 0;
     double sample_sum_ = 0.0;
     int64_t move_time_ns_ = 0;
+    int64_t settle_ns_ = 0;
     int64_t frame_duration_ns_ = 0;
-    int scans_done_ = 0;
+    bool scoring_ = false;
+    int exposure_frames_ = 0;
+    double last_score_ = 0.0;
     double coarse_min_score_ = 0.0;
     std::vector<std::pair<int32_t, double>> fine_scores_;
     std::vector<int32_t> scan_positions_;

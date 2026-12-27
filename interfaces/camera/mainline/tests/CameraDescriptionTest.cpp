@@ -151,6 +151,21 @@ TEST(CameraDescriptionTest, Autofocus) {
                                     ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO}));
 }
 
+TEST(CameraDescriptionTest, MeteringRegions) {
+    CameraCandidate candidate = Webcam(true, Facing::kBack, 90);
+    auto processed = CameraDescription::Create(candidate);
+    ASSERT_NE(processed, nullptr);
+    EXPECT_EQ(processed->characteristics().GetI32s(ANDROID_CONTROL_MAX_REGIONS),
+              (std::vector<int32_t>{0, 0, 0}));
+
+    for (auto& format : candidate.formats) format.fourcc = V4L2_PIX_FMT_SGRBG10P;
+    candidate.has_focus = true;
+    auto raw = CameraDescription::Create(candidate);
+    ASSERT_NE(raw, nullptr);
+    EXPECT_EQ(raw->characteristics().GetI32s(ANDROID_CONTROL_MAX_REGIONS),
+              (std::vector<int32_t>{1, 0, 1}));
+}
+
 TEST(CameraDescriptionTest, CharacteristicsKeysListEveryKey) {
     auto description = CameraDescription::Create(Webcam());
     ASSERT_NE(description, nullptr);

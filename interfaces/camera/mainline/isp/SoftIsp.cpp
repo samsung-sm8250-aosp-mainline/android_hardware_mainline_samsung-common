@@ -67,93 +67,133 @@ int Green(int left, int right, int up, int down) {
     return (left + right + up + down + 2) / 4;
 }
 
-// Keep the original previous row so the filter is independent of scan direction.
-void FilterPlane(uint8_t* pixels, int stride, int width, int height, int noise, bool sharpen) {
-    if (width < 3 || height < 3) return;
-    std::vector<uint8_t> previous(pixels, pixels + width);
-    for (int y = 1; y < height - 1; ++y) {
-        auto* row = pixels + static_cast<size_t>(y) * stride;
-        int left = row[0];
-        for (int x = 1; x < width - 1; ++x) {
-            const int center = row[x];
-            const int right = row[x + 1];
-            const int up = previous[x];
-            const int down = row[stride + x];
-            previous[x] = center;
-            const int average = (up + down + left + right + 2) / 4;
-            const int detail = center - average;
-            const int low = std::min({left, right, up, down});
-            const int high = std::max({left, right, up, down});
-            if (noise && high - low <= 2 * noise && std::abs(detail) <= noise) {
-                row[x] = (center + average + 1) / 2;
-            } else if (sharpen && std::abs(detail) >= 4 && center > low && center < high) {
-                row[x] = std::clamp(center + std::clamp(detail / 4, -4, 4), low, high);
-            }
-            left = center;
+// Rows of the output each chunk of work covers. Small enough for the
+// intermediate rows to stay in the L2 cache.
+constexpr int kChunkRows = 16;
+// Samples kept left and right of a strip, for interpolating at its borders.
+constexpr int kPadding = 4;
+// Say of the whole frame in metering, when that is of a part of it.
+constexpr double kFrameWeight = 0.1;
+
+int ChunkCount(int rows, int chunk_rows) {
+    return (rows + chunk_rows - 1) / chunk_rows;
+}
+
+// One sample of a row, without unpacking the row.
+int SampleAt(const BayerFormat& format, const uint8_t* row, int x) {
+    switch (format.packing) {
+        case BayerPacking::k8:
+            return row[x];
+        case BayerPacking::k16:
+            return (row[2 * x] | (row[2 * x + 1] << 8)) & ((1 << format.bits) - 1);
+        case BayerPacking::kMipi10: {
+            const uint8_t* group = row + (x / 4) * 5;
+            return (group[x % 4] << 2) | ((group[4] >> (2 * (x % 4))) & 3);
+        }
+        case BayerPacking::kMipi12: {
+            const uint8_t* group = row + (x / 2) * 3;
+            return (group[x % 2] << 4) | ((group[2] >> (4 * (x % 2))) & 0xf);
+        }
+    }
+    return 0;
+}
+
+void WritePixel(int red, int green, int blue, const std::array<int32_t, 9>* ccm,
+                const uint8_t* gamma, uint8_t* out) {
+    if (ccm != nullptr) {
+        const auto correct = [&](int channel) {
+            const int64_t value = static_cast<int64_t>((*ccm)[3 * channel]) * red +
+                                  static_cast<int64_t>((*ccm)[3 * channel + 1]) * green +
+                                  static_cast<int64_t>((*ccm)[3 * channel + 2]) * blue;
+            return gamma[std::clamp<int64_t>(value >> 10, 0, 65535) >> 4];
+        };
+        const int corrected[3] = {correct(0), correct(1), correct(2)};
+        red = corrected[0];
+        green = corrected[1];
+        blue = corrected[2];
+    }
+    out[0] = static_cast<uint8_t>(blue);
+    out[1] = static_cast<uint8_t>(green);
+    out[2] = static_cast<uint8_t>(red);
+    out[3] = 255;
+}
+
+// Demosaics a row of even width. The rows must be readable from -1 to `width`.
+// With `matrix` the samples are linear 16 bit, and gamma is applied after it.
+template <bool still, bool matrix, bool green_first, bool red_row, typename T>
+void DemosaicRow(const T* __restrict up, const T* __restrict mid, const T* __restrict down,
+                 int width, const std::array<int32_t, 9>* ccm, uint8_t* __restrict out) {
+    const uint8_t* gamma = GammaTable().data();
+    const auto* applied = matrix ? ccm : nullptr;
+    for (int x = 0; x < width; x += 2) {
+        {
+            // A green sample: its row's colour beside it, the other one above.
+            const int g = green_first ? x : x + 1;
+            const int beside = (mid[g - 1] + mid[g + 1] + 1) >> 1;
+            const int above = (up[g] + down[g] + 1) >> 1;
+            WritePixel(red_row ? beside : above, mid[g], red_row ? above : beside, applied, gamma,
+                       out + 4 * g);
+        }
+        {
+            const int c = green_first ? x + 1 : x;
+            const int green = Green<still, T>(mid[c - 1], mid[c + 1], up[c], down[c]);
+            const int other = (up[c - 1] + up[c + 1] + down[c - 1] + down[c + 1] + 2) >> 2;
+            WritePixel(red_row ? mid[c] : other, green, red_row ? other : mid[c], applied, gamma,
+                       out + 4 * c);
         }
     }
 }
 
-// With `ccm` (fixed point, x1024) the samples are linear
-// 16 bit and gamma is applied after the matrix.
-template <bool still, typename T>
-void Demosaic(const T* mosaic, int width, int height, const BayerFormat& format,
-              const std::array<int32_t, 9>* ccm, uint8_t* argb) {
-    const auto& gamma = GammaTable();
-    for (int y = 0; y < height; ++y) {
-        const T* up = mosaic + static_cast<size_t>(Reflect(y - 1, height)) * width;
-        const T* mid = mosaic + static_cast<size_t>(y) * width;
-        const T* down = mosaic + static_cast<size_t>(Reflect(y + 1, height)) * width;
-        uint8_t* out = argb + static_cast<size_t>(y) * width * 4;
-        for (int x = 0; x < width; ++x) {
-            const int left = Reflect(x - 1, width);
-            const int right = Reflect(x + 1, width);
-            const int center = mid[x];
-            const int horizontal = (mid[left] + mid[right] + 1) >> 1;
-            const int vertical = (up[x] + down[x] + 1) >> 1;
-            int rgb[3];
-            switch (format.ColorAt(x, y)) {
-                case BayerColor::kRed:
-                    rgb[0] = center;
-                    rgb[1] = Green<still, T>(mid[left], mid[right], up[x], down[x]);
-                    rgb[2] = (up[left] + up[right] + down[left] + down[right] + 2) >> 2;
-                    break;
-                case BayerColor::kBlue:
-                    rgb[2] = center;
-                    rgb[1] = Green<still, T>(mid[left], mid[right], up[x], down[x]);
-                    rgb[0] = (up[left] + up[right] + down[left] + down[right] + 2) >> 2;
-                    break;
-                case BayerColor::kGreenRed:
-                    // Red to the left and right, blue above and below.
-                    rgb[1] = center;
-                    rgb[0] = horizontal;
-                    rgb[2] = vertical;
-                    break;
-                case BayerColor::kGreenBlue:
-                default:
-                    rgb[1] = center;
-                    rgb[2] = horizontal;
-                    rgb[0] = vertical;
-                    break;
-            }
-            if (ccm != nullptr) {
-                int corrected[3];
-                for (int channel = 0; channel < 3; ++channel) {
-                    const int64_t value = static_cast<int64_t>((*ccm)[3 * channel]) * rgb[0] +
-                                          static_cast<int64_t>((*ccm)[3 * channel + 1]) * rgb[1] +
-                                          static_cast<int64_t>((*ccm)[3 * channel + 2]) * rgb[2];
-                    corrected[channel] = gamma[std::clamp<int64_t>(value >> 10, 0, 65535) >> 4];
-                }
-                rgb[0] = corrected[0];
-                rgb[1] = corrected[1];
-                rgb[2] = corrected[2];
-            }
-            out[4 * x] = static_cast<uint8_t>(rgb[2]);
-            out[4 * x + 1] = static_cast<uint8_t>(rgb[1]);
-            out[4 * x + 2] = static_cast<uint8_t>(rgb[0]);
-            out[4 * x + 3] = 255;
+template <bool still, bool matrix, typename T>
+void DemosaicRow(const T* up, const T* mid, const T* down, int width, const BayerFormat& format,
+                 int y, const std::array<int32_t, 9>* ccm, uint8_t* out) {
+    const BayerColor first = format.ColorAt(0, y);
+    const BayerColor second = format.ColorAt(1, y);
+    const bool green_first =
+            first == BayerColor::kGreenRed || first == BayerColor::kGreenBlue;
+    const bool red_row = first == BayerColor::kRed || second == BayerColor::kRed;
+    if (green_first) {
+        if (red_row) {
+            DemosaicRow<still, matrix, true, true>(up, mid, down, width, ccm, out);
+        } else {
+            DemosaicRow<still, matrix, true, false>(up, mid, down, width, ccm, out);
         }
+    } else if (red_row) {
+        DemosaicRow<still, matrix, false, true>(up, mid, down, width, ccm, out);
+    } else {
+        DemosaicRow<still, matrix, false, false>(up, mid, down, width, ccm, out);
     }
+}
+
+const std::array<uint8_t, 256>& SaturationTable() {
+    static const std::array<uint8_t, 256> table = [] {
+        std::array<uint8_t, 256> result;
+        for (int i = 0; i < 256; ++i) {
+            result[i] = static_cast<uint8_t>(std::clamp(
+                    static_cast<int>(std::lround(128 + (i - 128) * SoftIsp::kSaturation)), 16,
+                    240));
+        }
+        return result;
+    }();
+    return table;
+}
+
+void Saturate(I420Image* image, int first_row, int rows) {
+    const auto& table = SaturationTable();
+    for (uint8_t* plane : {image->u(), image->v()}) {
+        uint8_t* pixels = plane + static_cast<size_t>(first_row) * image->uv_stride();
+        const size_t count = static_cast<size_t>(rows) * image->uv_stride();
+        for (size_t i = 0; i < count; ++i) pixels[i] = table[pixels[i]];
+    }
+}
+
+// Converts `rows` (even) rows of ARGB to rows of `out` from `first_row` (even).
+void StoreRows(const uint8_t* argb, int width, int first_row, int rows, I420Image* out) {
+    const size_t chroma = static_cast<size_t>(first_row / 2) * out->uv_stride();
+    libyuv::ARGBToI420(argb, width * 4,
+                       out->y() + static_cast<size_t>(first_row) * out->y_stride(),
+                       out->y_stride(), out->u() + chroma, out->uv_stride(), out->v() + chroma,
+                       out->uv_stride(), width, rows);
 }
 
 }  // namespace
@@ -191,7 +231,7 @@ void SoftIsp::BuildLuts(const BayerFormat& bayer, const IspParams& params, bool 
 }
 
 bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
-                      const IspParams& params, I420Image* out, double still_gain) {
+                      const IspParams& params, I420Image* out, const IspOptions& options) {
     stats_ = {};
     const auto bayer = GetBayerFormat(format.fourcc);
     if (!bayer.has_value() || frame.error || frame.planes.size() != 1 ||
@@ -211,179 +251,394 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
         return false;
     }
 
-    const bool still = still_gain > 0.0;
-    BuildLuts(*bayer, params, still);
-    const int white = (1 << bayer->bits) - 1;
-    const int black = std::clamp(black_level_.value_or(16 << (bayer->bits - 8)), 0, white - 1);
-    const int clipped = static_cast<int>(white * kClipped);
-    const double range = white - black;
-
-    row_.resize(width);
-    if (ccm_.has_value()) {
-        linear_mosaic_.resize(static_cast<size_t>(width) * height);
-    } else {
-        mosaic_.resize(static_cast<size_t>(width) * height);
-    }
-    double sums[4] = {};
-    double awb_sums[4] = {};
-    uint64_t samples = 0;
-    uint64_t clipped_samples = 0;
-    uint64_t blocks = 0;
-    uint64_t awb_blocks = 0;
-    uint64_t histogram[kHistogramBins] = {};
-    double block_sum = 0.0;
-    double weighted_sum = 0.0;
-    double weight_total = 0.0;
-    for (uint32_t y = 0; y < height; ++y) {
-        UnpackBayerRow(*bayer, frame.planes[0].data + static_cast<size_t>(y) * stride, width,
-                       row_.data());
-        if (ccm_.has_value()) {
-            uint16_t* dst = linear_mosaic_.data() + static_cast<size_t>(y) * width;
-            const auto& even = linear_luts_[static_cast<int>(bayer->ColorAt(0, y))];
-            const auto& odd = linear_luts_[static_cast<int>(bayer->ColorAt(1, y))];
-            for (uint32_t x = 0; x < width; x += 2) {
-                dst[x] = even[row_[x]];
-                dst[x + 1] = odd[row_[x + 1]];
-            }
-        } else {
-            uint8_t* dst = mosaic_.data() + static_cast<size_t>(y) * width;
-            const auto& even = luts_[static_cast<int>(bayer->ColorAt(0, y))];
-            const auto& odd = luts_[static_cast<int>(bayer->ColorAt(1, y))];
-            for (uint32_t x = 0; x < width; x += 2) {
-                dst[x] = even[row_[x]];
-                dst[x + 1] = odd[row_[x + 1]];
-            }
-        }
-
-        if ((y / 2) % kStatsStep != 0) continue;
-        for (uint32_t x = 0; x < width; x += 2 * kStatsStep) {
-            for (uint32_t dx = 0; dx < 2; ++dx) {
-                const int value = row_[x + dx];
-                sums[static_cast<int>(bayer->ColorAt(x + dx, y))] += std::max(value - black, 0);
-                clipped_samples += value >= clipped;
-                ++samples;
-            }
-        }
-        if (y % 2 == 0) {
-            stats_row_ = row_;
-            continue;
-        }
-        for (uint32_t x = 0; x < width; x += 2 * kStatsStep) {
-            const int values[4] = {stats_row_[x], stats_row_[x + 1], row_[x], row_[x + 1]};
-            const BayerColor colors[4] = {bayer->ColorAt(x, y - 1), bayer->ColorAt(x + 1, y - 1),
-                                          bayer->ColorAt(x, y), bayer->ColorAt(x + 1, y)};
-            double linear[4];
-            double luminance = 0.0;
-            bool awb = true;
-            for (int i = 0; i < 4; ++i) {
-                linear[i] = std::max(values[i] - black, 0) / range;
-                luminance += linear[i] / 4.0;
-                awb = awb && linear[i] >= kAwbMin && linear[i] <= kAwbMax;
-            }
-            ++blocks;
-            block_sum += luminance;
-            const double cx = std::abs(static_cast<double>(x + 1) - width / 2.0) / (width / 2.0);
-            const double cy = std::abs(static_cast<double>(y) - height / 2.0) / (height / 2.0);
-            const double weight = 1.0 + 2.0 * (1.0 - cx * cx) * (1.0 - cy * cy);
-            weighted_sum += weight * luminance;
-            weight_total += weight;
-            histogram[std::min(static_cast<int>(luminance * kHistogramBins), kHistogramBins - 1)]++;
-            if (awb) {
-                ++awb_blocks;
-                for (int i = 0; i < 4; ++i) {
-                    awb_sums[static_cast<int>(colors[i])] += std::max(values[i] - black, 0);
-                }
-            }
-        }
-    }
-    if (samples > 0) {
-        // A quarter of the samples are red, a quarter blue, half green.
-        const double quarter = samples / 4.0;
-        stats_.valid = true;
-        stats_.red = sums[static_cast<int>(BayerColor::kRed)] / quarter / range;
-        stats_.blue = sums[static_cast<int>(BayerColor::kBlue)] / quarter / range;
-        stats_.green = (sums[static_cast<int>(BayerColor::kGreenRed)] +
-                        sums[static_cast<int>(BayerColor::kGreenBlue)]) /
-                       (2 * quarter) / range;
-        stats_.saturated = static_cast<double>(clipped_samples) / samples;
-    }
-    if (blocks > 0 && block_sum > 0.0) {
-        stats_.metering_weight =
-                std::clamp((weighted_sum / weight_total) / (block_sum / blocks), 0.6, 1.7);
-        uint64_t above = 0;
-        for (int bin = kHistogramBins - 1; bin >= 0; --bin) {
-            above += histogram[bin];
-            if (above * 100 >= blocks * 3) {
-                stats_.highlight = (bin + 1.0) / kHistogramBins;
-                break;
-            }
-        }
-    }
-    if (awb_blocks >= 16 && awb_blocks * 100 >= blocks) {
-        stats_.awb_red = awb_sums[static_cast<int>(BayerColor::kRed)] / awb_blocks / range;
-        stats_.awb_blue = awb_sums[static_cast<int>(BayerColor::kBlue)] / awb_blocks / range;
-        stats_.awb_green = (awb_sums[static_cast<int>(BayerColor::kGreenRed)] +
-                            awb_sums[static_cast<int>(BayerColor::kGreenBlue)]) /
-                           (2.0 * awb_blocks) / range;
-    }
-
-    argb_.resize(static_cast<size_t>(width) * height * 4);
     const int w = static_cast<int>(width);
     const int h = static_cast<int>(height);
-    const auto demosaic = [&](const auto* pixels, const std::array<int32_t, 9>* matrix) {
-        if (still) {
-            Demosaic<true>(pixels, w, h, *bayer, matrix, argb_.data());
-        } else {
-            Demosaic<false>(pixels, w, h, *bayer, matrix, argb_.data());
-        }
+    // Binned output also has to have an even size.
+    const bool half = options.half && w >= 4 && h >= 4;
+    const bool still = !half && options.still_gain > 0.0;
+    region_ = {0, 0, w, h};
+    if (options.region.width > 0 && options.region.height > 0) {
+        // Multiples of 4 start a group of any packing.
+        const int left = std::clamp(options.region.x, 0, w - 1) & ~3;
+        const int top = std::clamp(options.region.y, 0, h - 1) & ~3;
+        const int right =
+                std::clamp((options.region.x + options.region.width + 3) & ~3, left + 2, w);
+        const int bottom =
+                std::clamp((options.region.y + options.region.height + 3) & ~3, top + 2, h);
+        region_ = {left, top, right - left, bottom - top};
+    }
+    if (half) {
+        region_.width = std::max(region_.width & ~3, 4);
+        region_.height = std::max(region_.height & ~3, 4);
+        region_.x = std::min(region_.x, (w - region_.width) & ~3);
+        region_.y = std::min(region_.y, (h - region_.height) & ~3);
+    }
+
+    if (pool_ == nullptr) pool_ = std::make_unique<WorkerPool>();
+    BuildLuts(*bayer, params, still);
+    const int white = (1 << bayer->bits) - 1;
+    const Source source = {
+            .bayer = *bayer,
+            .data = frame.planes[0].data,
+            .stride = stride,
+            .width = w,
+            .height = h,
+            .black = std::clamp(black_level_.value_or(16 << (bayer->bits - 8)), 0, white - 1),
+            .white = white,
     };
+    GatherStats(source, options);
+
+    const int scale = half ? 2 : 1;
+    out->Resize(region_.width / scale, region_.height / scale);
+    out->full_range = false;
     if (ccm_.has_value()) {
         std::array<int32_t, 9> fixed;
         for (size_t i = 0; i < fixed.size(); ++i) {
             fixed[i] = static_cast<int32_t>(std::lround((*ccm_)[i] * 1024.0));
         }
-        demosaic(linear_mosaic_.data(), &fixed);
+        if (half) {
+            ProcessHalf(source, linear_luts_, &fixed, out);
+        } else {
+            ProcessFull(source, linear_luts_, &fixed, still, out);
+        }
+    } else if (half) {
+        ProcessHalf(source, luts_, nullptr, out);
     } else {
-        demosaic(mosaic_.data(), nullptr);
-    }
-
-    out->Resize(w, h);
-    out->full_range = false;
-    if (libyuv::ARGBToI420(argb_.data(), w * 4, out->y(), out->y_stride(), out->u(),
-                           out->uv_stride(), out->v(), out->uv_stride(), w, h) != 0) {
-        return false;
+        ProcessFull(source, luts_, nullptr, still, out);
     }
 
     if (still) {
-        const int noise = static_cast<int>(std::clamp(std::log2(still_gain) * 3.0, 0.0, 12.0));
-        FilterPlane(out->y(), out->y_stride(), w, h, noise, still_gain < 2.0);
+        const int noise =
+                static_cast<int>(std::clamp(std::log2(options.still_gain) * 3.0, 0.0, 12.0));
+        FilterPlane(out->y(), out->y_stride(), out->width(), out->height(), noise,
+                    options.still_gain < 2.0);
         if (noise > 0) {
             for (auto* plane : {out->u(), out->v()}) {
-                FilterPlane(plane, out->uv_stride(), w / 2, h / 2, noise + 4, false);
+                FilterPlane(plane, out->uv_stride(), out->width() / 2, out->height() / 2,
+                            noise + 4, false);
             }
         }
-    }
-
-    if (!ccm_.has_value()) {
-        static const std::array<uint8_t, 256> kChroma = [] {
-            std::array<uint8_t, 256> table;
-            for (int i = 0; i < 256; ++i) {
-                table[i] = static_cast<uint8_t>(std::clamp(
-                        static_cast<int>(std::lround(128 + (i - 128) * kSaturation)), 16, 240));
-            }
-            return table;
-        }();
-        const size_t chroma = static_cast<size_t>(out->uv_stride()) * ((h + 1) / 2);
-        for (uint8_t* plane : {out->u(), out->v()}) {
-            for (size_t i = 0; i < chroma; ++i) plane[i] = kChroma[plane[i]];
-        }
+        if (!ccm_.has_value()) Saturate(out, 0, out->height() / 2);
     }
     return true;
 }
 
+void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
+    struct Sums {
+        double colors[4] = {};
+        double awb[4] = {};
+        uint64_t clipped = 0;
+        uint64_t blocks = 0;
+        uint64_t awb_blocks = 0;
+        uint64_t visible_blocks = 0;
+        uint64_t histogram[kHistogramBins] = {};
+        double luminance = 0.0;
+        double weighted = 0.0;
+        double weights = 0.0;
+    };
+    const BayerFormat& bayer = source.bayer;
+    const int black = source.black;
+    const int clipped = static_cast<int>(source.white * kClipped);
+    const double range = source.white - black;
+    const Rect& view = region_;
+    const Rect& spot = options.metering;
+    const bool whole = view.width == source.width && view.height == source.height;
+    const bool has_spot = spot.width > 0 && spot.height > 0;
+    constexpr int kStep = 2 * kStatsStep;
+    // Rows of blocks per chunk.
+    constexpr int kChunkBlocks = 8;
+    const int block_rows = ChunkCount(source.height, kStep);
+    const int chunks = ChunkCount(block_rows, kChunkBlocks);
+    std::vector<Sums> partial(chunks);
+
+    pool_->Run(chunks, [&](int chunk) {
+        Sums sums;
+        const int end = std::min((chunk + 1) * kChunkBlocks, block_rows);
+        for (int block_row = chunk * kChunkBlocks; block_row < end; ++block_row) {
+            const int y = block_row * kStep;
+            const uint8_t* top = source.data + static_cast<size_t>(y) * source.stride;
+            const uint8_t* bottom = top + source.stride;
+            const double cy = std::abs(y + 1 - view.y - view.height / 2.0) / (view.height / 2.0);
+            for (int x = 0; x < source.width; x += kStep) {
+                const int values[4] = {SampleAt(bayer, top, x), SampleAt(bayer, top, x + 1),
+                                       SampleAt(bayer, bottom, x), SampleAt(bayer, bottom, x + 1)};
+                double block = 0.0;
+                bool awb = true;
+                for (int i = 0; i < 4; ++i) {
+                    const int value = std::max(values[i] - black, 0);
+                    sums.colors[static_cast<int>(bayer.pattern[i])] += value;
+                    sums.clipped += values[i] >= clipped;
+                    const double linear = value / range;
+                    block += linear / 4.0;
+                    awb = awb && linear >= kAwbMin && linear <= kAwbMax;
+                }
+                ++sums.blocks;
+                sums.luminance += block;
+                if (awb) {
+                    ++sums.awb_blocks;
+                    for (int i = 0; i < 4; ++i) {
+                        sums.awb[static_cast<int>(bayer.pattern[i])] +=
+                                std::max(values[i] - black, 0);
+                    }
+                }
+
+                const double cx = std::abs(x + 1 - view.x - view.width / 2.0) / (view.width / 2.0);
+                const bool visible = cx <= 1.0 && cy <= 1.0;
+                double weight = 0.0;
+                if (has_spot) {
+                    if (x + 1 >= spot.x && x + 1 < spot.x + spot.width && y + 1 >= spot.y &&
+                        y + 1 < spot.y + spot.height) {
+                        weight = 1.0;
+                    }
+                } else if (visible) {
+                    weight = 1.0 + 2.0 * (1.0 - cx * cx) * (1.0 - cy * cy);
+                }
+                sums.weighted += weight * block;
+                sums.weights += weight;
+                if (visible) {
+                    ++sums.visible_blocks;
+                    ++sums.histogram[std::min(static_cast<int>(block * kHistogramBins),
+                                              kHistogramBins - 1)];
+                }
+            }
+        }
+        partial[chunk] = sums;
+    });
+
+    Sums total;
+    for (const Sums& sums : partial) {
+        for (int i = 0; i < 4; ++i) {
+            total.colors[i] += sums.colors[i];
+            total.awb[i] += sums.awb[i];
+        }
+        for (int i = 0; i < kHistogramBins; ++i) total.histogram[i] += sums.histogram[i];
+        total.clipped += sums.clipped;
+        total.blocks += sums.blocks;
+        total.awb_blocks += sums.awb_blocks;
+        total.visible_blocks += sums.visible_blocks;
+        total.luminance += sums.luminance;
+        total.weighted += sums.weighted;
+        total.weights += sums.weights;
+    }
+    if (total.blocks == 0) return;
+
+    const auto mean = [&](const double* colors, uint64_t blocks, double* red, double* green,
+                          double* blue) {
+        // Each block has one red, one blue and two green samples.
+        *red = colors[static_cast<int>(BayerColor::kRed)] / blocks / range;
+        *blue = colors[static_cast<int>(BayerColor::kBlue)] / blocks / range;
+        *green = (colors[static_cast<int>(BayerColor::kGreenRed)] +
+                  colors[static_cast<int>(BayerColor::kGreenBlue)]) /
+                 (2.0 * blocks) / range;
+    };
+    stats_.valid = true;
+    mean(total.colors, total.blocks, &stats_.red, &stats_.green, &stats_.blue);
+    stats_.saturated = static_cast<double>(total.clipped) / (4.0 * total.blocks);
+    if (total.awb_blocks >= 16 && total.awb_blocks * 100 >= total.blocks) {
+        mean(total.awb, total.awb_blocks, &stats_.awb_red, &stats_.awb_green, &stats_.awb_blue);
+    }
+    if (total.luminance > 0.0) {
+        const double weight =
+                total.weights > 0.0
+                        ? (total.weighted / total.weights) / (total.luminance / total.blocks)
+                        : 1.0;
+        // A spot, or a part of the frame, may really differ a lot from the rest.
+        stats_.metering_weight = has_spot || !whole
+                                         ? (1.0 - kFrameWeight) * weight + kFrameWeight
+                                         : std::clamp(weight, 0.6, 1.7);
+        uint64_t above = 0;
+        for (int bin = kHistogramBins - 1; bin >= 0; --bin) {
+            above += total.histogram[bin];
+            if (above > 0 && above * 100 >= total.visible_blocks * 3) {
+                stats_.highlight = (bin + 1.0) / kHistogramBins;
+                break;
+            }
+        }
+    }
+}
+
+template <typename T>
+void SoftIsp::ProcessFull(const Source& source, const std::array<std::vector<T>, 4>& luts,
+                          const std::array<int32_t, 9>* ccm, bool still, I420Image* out) {
+    const BayerFormat& bayer = source.bayer;
+    const int width = region_.width;
+    // Unpack a few samples more than needed on both sides, where there are any.
+    const int left = std::max(region_.x - kPadding, 0);
+    const int right = std::min(region_.x + width + kPadding, source.width);
+
+    pool_->Run(ChunkCount(region_.height, kChunkRows), [&](int chunk) {
+        thread_local std::vector<uint16_t> unpacked;
+        thread_local std::vector<T> mosaic;
+        thread_local std::vector<uint8_t> argb;
+        const int first = chunk * kChunkRows;
+        const int rows = std::min(kChunkRows, region_.height - first);
+        const size_t mosaic_stride = static_cast<size_t>(width) + 2 * kPadding;
+        unpacked.resize(right - left);
+        mosaic.resize(mosaic_stride * (rows + 2));
+        argb.resize(static_cast<size_t>(width) * 4 * rows);
+
+        for (int i = 0; i < rows + 2; ++i) {
+            // Mirrored at the edges of the frame, which keeps the colours.
+            const int y = Reflect(region_.y + first + i - 1, source.height);
+            UnpackBayerRow(bayer,
+                           source.data + static_cast<size_t>(y) * source.stride +
+                                   bayer.RowBytes(left),
+                           right - left, unpacked.data());
+            const T* even = luts[static_cast<int>(bayer.ColorAt(0, y))].data();
+            const T* odd = luts[static_cast<int>(bayer.ColorAt(1, y))].data();
+            // `dst[x]` is column x of the region.
+            T* dst = mosaic.data() + mosaic_stride * i + kPadding;
+            T* row = dst + (left - region_.x);
+            for (int x = 0; x < right - left; x += 2) {
+                row[x] = even[unpacked[x]];
+                row[x + 1] = odd[unpacked[x + 1]];
+            }
+            if (left == region_.x) dst[-1] = dst[1];
+            if (right == region_.x + width) dst[width] = dst[width - 2];
+        }
+        for (int i = 0; i < rows; ++i) {
+            const T* mid = mosaic.data() + mosaic_stride * (i + 1) + kPadding;
+            const T* up = mid - mosaic_stride;
+            const T* down = mid + mosaic_stride;
+            const int y = region_.y + first + i;
+            uint8_t* dst = argb.data() + static_cast<size_t>(width) * 4 * i;
+            if (still) {
+                ccm ? DemosaicRow<true, true>(up, mid, down, width, bayer, y, ccm, dst)
+                    : DemosaicRow<true, false>(up, mid, down, width, bayer, y, ccm, dst);
+            } else {
+                ccm ? DemosaicRow<false, true>(up, mid, down, width, bayer, y, ccm, dst)
+                    : DemosaicRow<false, false>(up, mid, down, width, bayer, y, ccm, dst);
+            }
+        }
+        StoreRows(argb.data(), width, first, rows, out);
+        // Stills are saturated after they are filtered.
+        if (ccm == nullptr && !still) Saturate(out, first / 2, rows / 2);
+    });
+}
+
+template <typename T>
+void SoftIsp::ProcessHalf(const Source& source, const std::array<std::vector<T>, 4>& luts,
+                          const std::array<int32_t, 9>* ccm, I420Image* out) {
+    const BayerFormat& bayer = source.bayer;
+    const int width = region_.width;
+    int red = 0;
+    int blue = 0;
+    int greens[2] = {};
+    int found = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (bayer.pattern[i] == BayerColor::kRed) {
+            red = i;
+        } else if (bayer.pattern[i] == BayerColor::kBlue) {
+            blue = i;
+        } else {
+            greens[found++] = i;
+        }
+    }
+
+    pool_->Run(ChunkCount(out->height(), kChunkRows), [&](int chunk) {
+        thread_local std::vector<uint16_t> unpacked;
+        thread_local std::vector<uint8_t> argb;
+        const uint8_t* gamma = GammaTable().data();
+        const int first = chunk * kChunkRows;
+        const int rows = std::min(kChunkRows, out->height() - first);
+        const int out_width = width / 2;
+        unpacked.resize(2 * static_cast<size_t>(width));
+        argb.resize(static_cast<size_t>(out_width) * 4 * rows);
+        const uint16_t* row[2] = {unpacked.data(), unpacked.data() + width};
+        const T* lut[4];
+        for (int i = 0; i < 4; ++i) lut[i] = luts[static_cast<int>(bayer.pattern[i])].data();
+        const uint16_t* const r = row[red / 2] + red % 2;
+        const uint16_t* const g0 = row[greens[0] / 2] + greens[0] % 2;
+        const uint16_t* const g1 = row[greens[1] / 2] + greens[1] % 2;
+        const uint16_t* const b = row[blue / 2] + blue % 2;
+
+        for (int i = 0; i < rows; ++i) {
+            const int y = region_.y + 2 * (first + i);
+            for (int line = 0; line < 2; ++line) {
+                UnpackBayerRow(bayer,
+                               source.data + static_cast<size_t>(y + line) * source.stride +
+                                       bayer.RowBytes(region_.x),
+                               width, unpacked.data() + static_cast<size_t>(line) * width);
+            }
+            uint8_t* dst = argb.data() + static_cast<size_t>(out_width) * 4 * i;
+            for (int x = 0; x < out_width; ++x) {
+                const int green =
+                        (lut[greens[0]][g0[2 * x]] + lut[greens[1]][g1[2 * x]] + 1) >> 1;
+                WritePixel(lut[red][r[2 * x]], green, lut[blue][b[2 * x]], ccm, gamma,
+                           dst + 4 * x);
+            }
+        }
+        StoreRows(argb.data(), out_width, first, rows, out);
+        if (ccm == nullptr) Saturate(out, first / 2, rows / 2);
+    });
+}
+
+// Smooths noise and sharpens detail in place, from the unfiltered neighbours of
+// each pixel, so that the result does not depend on the order.
+void SoftIsp::FilterPlane(uint8_t* pixels, int stride, int width, int height, int noise,
+                          bool sharpen) {
+    if (width < 3 || height < 3) return;
+    constexpr int kRows = 64;
+    // Rows 1 to height - 2 are filtered.
+    const int chunks = ChunkCount(height - 2, kRows);
+    // The unfiltered rows around each chunk, which its neighbours change.
+    std::vector<uint8_t> above(static_cast<size_t>(chunks) * width);
+    std::vector<uint8_t> below(static_cast<size_t>(chunks) * width);
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int begin = 1 + chunk * kRows;
+        const int end = std::min(begin + kRows, height - 1);
+        std::copy_n(pixels + static_cast<size_t>(begin - 1) * stride, width,
+                    above.data() + static_cast<size_t>(chunk) * width);
+        std::copy_n(pixels + static_cast<size_t>(end) * stride, width,
+                    below.data() + static_cast<size_t>(chunk) * width);
+    }
+    pool_->Run(chunks, [&](int chunk) {
+        const int begin = 1 + chunk * kRows;
+        const int end = std::min(begin + kRows, height - 1);
+        uint8_t* previous = above.data() + static_cast<size_t>(chunk) * width;
+        for (int y = begin; y < end; ++y) {
+            uint8_t* row = pixels + static_cast<size_t>(y) * stride;
+            const uint8_t* next = y + 1 < end ? row + stride
+                                              : below.data() + static_cast<size_t>(chunk) * width;
+            int left = row[0];
+            for (int x = 1; x < width - 1; ++x) {
+                const int center = row[x];
+                const int right = row[x + 1];
+                const int up = previous[x];
+                const int down = next[x];
+                previous[x] = static_cast<uint8_t>(center);
+                const int average = (up + down + left + right + 2) / 4;
+                const int detail = center - average;
+                const int low = std::min({left, right, up, down});
+                const int high = std::max({left, right, up, down});
+                if (noise && high - low <= 2 * noise && std::abs(detail) <= noise) {
+                    row[x] = static_cast<uint8_t>((center + average + 1) / 2);
+                } else if (sharpen && std::abs(detail) >= 4 && center > low && center < high) {
+                    row[x] = static_cast<uint8_t>(
+                            std::clamp(center + std::clamp(detail / 4, -4, 4), low, high));
+                }
+                left = center;
+            }
+        }
+    });
+}
+
 void DemosaicBilinear(const uint8_t* mosaic, int width, int height, const BayerFormat& format,
                       uint8_t* argb) {
-    Demosaic<false>(mosaic, width, height, format, nullptr, argb);
+    std::vector<uint8_t> rows[3];
+    for (auto& row : rows) row.resize(static_cast<size_t>(width) + 2);
+    for (int y = 0; y < height; ++y) {
+        for (int i = 0; i < 3; ++i) {
+            const uint8_t* src =
+                    mosaic + static_cast<size_t>(Reflect(y + i - 1, height)) * width;
+            std::copy_n(src, width, rows[i].data() + 1);
+            rows[i][0] = src[1];
+            rows[i][width + 1] = src[width - 2];
+        }
+        DemosaicRow<false, false>(rows[0].data() + 1, rows[1].data() + 1, rows[2].data() + 1,
+                                  width, format, y, nullptr,
+                                  argb + static_cast<size_t>(y) * width * 4);
+    }
 }
 
 }  // namespace aidl::android::hardware::camera::mainline

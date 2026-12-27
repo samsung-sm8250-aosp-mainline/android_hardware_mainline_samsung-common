@@ -108,10 +108,15 @@ void UnpackBayerRow(const BayerFormat& format, const uint8_t* src, uint32_t widt
         case BayerPacking::kMipi10:
             // 4 samples: their high 8 bits, then one byte with the low 2 bits
             // of each (first sample in the lowest bits).
+            for (; width >= 4; width -= 4, src += 5, dst += 4) {
+                const uint32_t low = src[4];
+                dst[0] = static_cast<uint16_t>((src[0] << 2) | (low & 3));
+                dst[1] = static_cast<uint16_t>((src[1] << 2) | ((low >> 2) & 3));
+                dst[2] = static_cast<uint16_t>((src[2] << 2) | ((low >> 4) & 3));
+                dst[3] = static_cast<uint16_t>((src[3] << 2) | (low >> 6));
+            }
             for (uint32_t x = 0; x < width; ++x) {
-                const uint8_t* group = src + (x / 4) * 5;
-                const uint32_t i = x % 4;
-                dst[x] = static_cast<uint16_t>((group[i] << 2) | ((group[4] >> (2 * i)) & 3));
+                dst[x] = static_cast<uint16_t>((src[x] << 2) | ((src[4] >> (2 * x)) & 3));
             }
             break;
         case BayerPacking::kMipi12:
