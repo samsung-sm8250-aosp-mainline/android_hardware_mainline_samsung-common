@@ -57,6 +57,8 @@ Stream MakeStream(int id, int width, int height, PixelFormat format,
     stream.rotation = StreamRotation::ROTATION_0;
     stream.groupId = -1;
     stream.colorSpace = -1;
+    stream.dynamicRangeProfile = metadata::RequestAvailableDynamicRangeProfilesMap::
+            ANDROID_REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES_MAP_STANDARD;
     return stream;
 }
 
