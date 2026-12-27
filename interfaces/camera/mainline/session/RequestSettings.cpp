@@ -139,18 +139,38 @@ RequestSettings ParseSettings(const Metadata& settings, const CameraDescription&
 Rect ToCaptureCoordinates(const Rect& region, Size active_array, Size capture) {
     if (active_array.width <= 0 || active_array.height <= 0)
         return {0, 0, capture.width, capture.height};
-    auto scale = [](int32_t value, int32_t to, int32_t from) {
-        return static_cast<int32_t>(static_cast<int64_t>(value) * to / from);
+    const std::array<float, 4> part = ToCaptureFraction(
+            {static_cast<float>(region.x) / active_array.width,
+             static_cast<float>(region.y) / active_array.height,
+             static_cast<float>(region.x + region.width) / active_array.width,
+             static_cast<float>(region.y + region.height) / active_array.height},
+            active_array, capture);
+    const auto pixels = [](float fraction, int32_t size) {
+        return static_cast<int32_t>(std::lround(fraction * size));
     };
-    Rect result = {scale(region.x, capture.width, active_array.width),
-                   scale(region.y, capture.height, active_array.height),
-                   scale(region.width, capture.width, active_array.width),
-                   scale(region.height, capture.height, active_array.height)};
-    result.width = std::clamp(result.width, 2, capture.width);
-    result.height = std::clamp(result.height, 2, capture.height);
+    Rect result = {pixels(part[0], capture.width), pixels(part[1], capture.height), 0, 0};
+    result.width = std::clamp(pixels(part[2], capture.width) - result.x, 2, capture.width);
+    result.height = std::clamp(pixels(part[3], capture.height) - result.y, 2, capture.height);
     result.x = std::clamp(result.x, 0, capture.width - result.width);
     result.y = std::clamp(result.y, 0, capture.height - result.height);
     return result;
+}
+
+std::array<float, 4> ToCaptureFraction(const std::array<float, 4>& region, Size active_array,
+                                       Size capture) {
+    if (active_array.Area() <= 0 || capture.Area() <= 0) return region;
+    // How much wider and taller the active array is than what the capture shows.
+    const double wider = std::max(
+            1.0, static_cast<double>(active_array.width) * capture.height /
+                         (static_cast<double>(active_array.height) * capture.width));
+    const double taller = std::max(
+            1.0, static_cast<double>(active_array.height) * capture.width /
+                         (static_cast<double>(active_array.width) * capture.height));
+    const auto map = [](float value, double factor) {
+        return static_cast<float>(std::clamp((value - 0.5) * factor + 0.5, 0.0, 1.0));
+    };
+    return {map(region[0], wider), map(region[1], taller), map(region[2], wider),
+            map(region[3], taller)};
 }
 
 Fraction ChooseFrameInterval(const std::vector<Fraction>& intervals, int32_t max_fps) {

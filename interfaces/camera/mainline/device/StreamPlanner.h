@@ -61,7 +61,9 @@ class StreamPlanner {
     // Largest first.
     const std::vector<OutputSize>& OutputSizes() const { return output_sizes_; }
     bool IsOutputSize(const Size& size) const;
-    // The largest capture size, i.e. the full field of view.
+    // The capture size with the full field of view. That is the largest one,
+    // but the raw modes of a sensor all span its width, so there the tallest
+    // shape comes first: 3264x2448 shows more than 3840x2160.
     Size MaxSize() const { return max_size_; }
     // Frame rates (frames per second) that some capture mode supports,
     // ascending.
@@ -77,7 +79,8 @@ class StreamPlanner {
     // As Plan(), but the capture mode must be the raw Bayer mode of
     // `raw_size` exactly, so a RAW output gets unscaled sensor samples.
     std::optional<CaptureMode> PlanRaw(const std::vector<Size>& outputs, Size raw_size) const;
-    // Largest raw Bayer capture mode, if the sensor delivers one.
+    // The raw Bayer capture mode with the full field of view, if the sensor
+    // delivers one.
     std::optional<CaptureMode> RawMode() const;
 
     const std::vector<CaptureMode>& Modes() const { return modes_; }

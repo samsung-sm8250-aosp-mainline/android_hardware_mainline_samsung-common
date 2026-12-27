@@ -144,6 +144,24 @@ TEST(ToCaptureCoordinatesTest, Scales) {
     EXPECT_LE(clamped.y + clamped.height, 480);
 }
 
+TEST(ToCaptureCoordinatesTest, OtherShape) {
+    // A 16:9 mode of a 4:3 sensor lacks the top and bottom.
+    const Size array = {3264, 2448};
+    EXPECT_EQ(ToCaptureCoordinates({0, 0, 3264, 2448}, array, {3840, 2160}),
+              (Rect{0, 0, 3840, 2160}));
+    EXPECT_EQ(ToCaptureCoordinates({0, 306, 3264, 1836}, array, {3264, 1836}),
+              (Rect{0, 0, 3264, 1836}));
+    // The same spot of the scene: 306 rows further up in the frame.
+    EXPECT_EQ(ToCaptureCoordinates({1000, 506, 400, 400}, array, {3264, 1836}),
+              (Rect{1000, 200, 400, 400}));
+    ExpectRegion(ToCaptureFraction({0.5f, 0.25f, 0.75f, 0.5f}, array, {3840, 2160}),
+                 {0.5f, 1.0f / 6, 0.75f, 0.5f});
+    // The same shape changes nothing, and no region stays none.
+    ExpectRegion(ToCaptureFraction({0.1f, 0.2f, 0.3f, 0.4f}, array, {1632, 1224}),
+                 {0.1f, 0.2f, 0.3f, 0.4f});
+    ExpectRegion(ToCaptureFraction({}, array, {3840, 2160}), {});
+}
+
 TEST(ChooseFrameIntervalTest, Picks) {
     const std::vector<Fraction> intervals = {{1, 60}, {1, 30}, {1, 15}};
     auto rate = [&](int32_t max) { return ChooseFrameInterval(intervals, max).denominator; };

@@ -451,7 +451,10 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
         return;
     }
 
-    const RequestSettings parsed = ParseSettings(*request.settings, *description_);
+    RequestSettings parsed = ParseSettings(*request.settings, *description_);
+    for (auto* spot : {&parsed.af_region, &parsed.ae_region}) {
+        *spot = ToCaptureFraction(*spot, description_->active_array(), capture_.size());
+    }
     FlashControl::Plan flash;
     const ::android::base::Result<int64_t> captured = [&]() -> ::android::base::Result<int64_t> {
         if (auto prepared = capture_.Prepare(parsed); !prepared.ok()) {

@@ -145,7 +145,8 @@ void CameraDescription::BuildCharacteristics() {
     const Size array = planner_.MaxSize();
     max_zoom_ = kMaxDigitalZoom;
     jpeg_max_size_ = static_cast<int32_t>(
-            std::min<int64_t>(array.Area() * 3 / 2 + kJpegHeaderSize, INT32_MAX));
+            std::min<int64_t>(planner_.OutputSizes().front().size.Area() * 3 / 2 + kJpegHeaderSize,
+                              INT32_MAX));
 
     // Fixed ranges for every frame rate, plus variable ones reaching down to
     // kMinRangeFrameRate.

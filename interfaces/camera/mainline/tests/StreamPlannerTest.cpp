@@ -55,6 +55,29 @@ TEST(StreamPlannerTest, OutputSizesIncludeStandardSizes) {
     }
 }
 
+TEST(StreamPlannerTest, WideSensorModes) {
+    // Unbinned 16:9 modes with more pixels than the 4:3 one that shows more.
+    StreamPlanner planner({Format(V4L2_PIX_FMT_SRGGB10P,
+                                  {Frame(6528, 3672, {{1, 30}, {1, 15}}),
+                                   Frame(3840, 2160, {{1, 30}, {1, 15}}),
+                                   Frame(3264, 2448, {{1, 60}, {1, 30}, {1, 15}}),
+                                   Frame(3264, 1836, {{1, 60}, {1, 30}, {1, 15}}),
+                                   Frame(1632, 1224, {{1, 120}, {1, 60}, {1, 30}, {1, 15}})})});
+    EXPECT_EQ(planner.MaxSize(), (Size{3264, 2448}));
+    ASSERT_TRUE(planner.RawMode().has_value());
+    EXPECT_EQ(planner.RawMode()->size, (Size{3264, 2448}));
+    EXPECT_EQ(planner.OutputSizes().front().size, (Size{6528, 3672}));
+    const auto plan = [&](const std::vector<Size>& outputs) { return planner.Plan(outputs)->size; };
+    EXPECT_EQ(plan({{1440, 1080}, {3264, 2448}}), (Size{3264, 2448}));
+    EXPECT_EQ(plan({{1440, 1080}, {1920, 1080}}), (Size{3264, 1836}));
+    EXPECT_EQ(plan({{1280, 720}}), (Size{1632, 1224}));
+    EXPECT_EQ(plan({{1280, 720}, {3840, 2160}}), (Size{3840, 2160}));
+    for (const auto& output : planner.OutputSizes()) {
+        const int fps = output.size.Area() > 1920 * 1080 ? 30 : 60;
+        EXPECT_NEAR(1e9 / output.min_frame_duration_ns, fps, 0.1) << output.size.width;
+    }
+}
+
 TEST(StreamPlannerTest, OutputDurationIsFastestContainingMode) {
     StreamPlanner planner(Webcam());
     for (const auto& output : planner.OutputSizes()) {

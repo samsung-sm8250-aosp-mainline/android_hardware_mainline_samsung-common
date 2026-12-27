@@ -52,8 +52,13 @@ struct RequestSettings {
 RequestSettings ParseSettings(const Metadata& settings, const CameraDescription& description);
 
 // Maps a rectangle in active array coordinates to a capture frame of
-// `capture`, which covers the full active array.
+// `capture`, see ToCaptureFraction().
 Rect ToCaptureCoordinates(const Rect& region, Size active_array, Size capture);
+
+// The same for a region in fractions (left, top, right, bottom) of the active
+// array. A capture of another shape shows the middle of the active array.
+std::array<float, 4> ToCaptureFraction(const std::array<float, 4>& region, Size active_array,
+                                       Size capture);
 
 // Picks the frame interval (from `intervals`, shortest first) for a target
 // fps range: the fastest one within `max_fps`, or the slowest if all are

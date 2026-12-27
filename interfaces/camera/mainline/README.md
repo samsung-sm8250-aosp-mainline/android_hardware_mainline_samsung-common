@@ -222,8 +222,11 @@ Everything is derived from what the capture node offers:
 * AE target fps ranges: a fixed range for every frame rate the device offers,
   plus a variable one from 15 fps up. Advertised rates are capped at 60 fps
   (30 fps above 1080p); sensor high-speed modes are not offered.
-* Raw Bayer sensors also offer one `RAW_SENSOR` stream at the largest raw
-  size, with CFA, white/black level and nominal sensitivity/exposure
+* The active array is the largest capture size. For raw Bayer sensors it is the
+  tallest shape instead, as their 16:9 modes lack the top and bottom of the
+  field of view, however many pixels they have.
+* Raw Bayer sensors also offer one `RAW_SENSOR` stream at the size of the
+  active array, with CFA, white/black level and nominal sensitivity/exposure
   metadata. DNG uses nominal linear sRGB primaries and D65 until sensor
   calibration is available.
 * Digital zoom up to 4x, center crop only.

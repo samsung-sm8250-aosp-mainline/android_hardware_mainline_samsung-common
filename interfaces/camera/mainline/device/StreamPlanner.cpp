@@ -41,6 +41,17 @@ int32_t FrameRate(int64_t frame_duration_ns) {
     return static_cast<int32_t>(std::lround(1e9 / static_cast<double>(frame_duration_ns)));
 }
 
+// Whether `size` has a wider field of view than `best`, see MaxSize().
+bool WiderView(const Size& size, const Size& best, bool sensor) {
+    if (sensor && best.Area() > 0) {
+        const double shape = static_cast<double>(size.height) / size.width;
+        const double best_shape = static_cast<double>(best.height) / best.width;
+        // Modes of one shape may differ by a few pixels.
+        if (std::abs(shape - best_shape) > 0.02) return shape > best_shape;
+    }
+    return size.Area() > best.Area();
+}
+
 }  // namespace
 
 int64_t CaptureMode::MinFrameDurationNs() const {
@@ -64,8 +75,17 @@ StreamPlanner::StreamPlanner(const std::vector<FormatDescription>& formats) {
         }
     }
 
+    const bool sensor = !modes_.empty() &&
+                        std::all_of(modes_.begin(), modes_.end(), [](const CaptureMode& mode) {
+                            return IsIspPixelFormat(mode.fourcc);
+                        });
     for (const auto& mode : modes_) {
-        if (mode.size.Area() > max_size_.Area()) max_size_ = mode.size;
+        if (WiderView(mode.size, max_size_, sensor)) max_size_ = mode.size;
+    }
+
+    Size largest;
+    for (const auto& mode : modes_) {
+        if (mode.size.Area() > largest.Area()) largest = mode.size;
     }
 
     // Capture sizes plus the standard ones that fit, each with the shortest
@@ -73,7 +93,7 @@ StreamPlanner::StreamPlanner(const std::vector<FormatDescription>& formats) {
     std::vector<Size> sizes;
     for (const auto& mode : modes_) sizes.push_back(mode.size);
     for (const auto& standard : kStandardSizes) {
-        if (max_size_.Contains(standard)) sizes.push_back(standard);
+        if (largest.Contains(standard)) sizes.push_back(standard);
     }
     for (const auto& size : sizes) {
         if (IsOutputSize(size)) continue;
@@ -113,7 +133,7 @@ std::optional<CaptureMode> StreamPlanner::RawMode() const {
     const CaptureMode* best = nullptr;
     for (const auto& mode : modes_) {
         if (!IsIspPixelFormat(mode.fourcc)) continue;
-        if (best == nullptr || mode.size.Area() > best->size.Area()) best = &mode;
+        if (best == nullptr || WiderView(mode.size, best->size, /*sensor=*/true)) best = &mode;
     }
     if (best == nullptr) return std::nullopt;
     return *best;
