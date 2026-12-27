@@ -32,6 +32,8 @@ class FocusControl {
     static constexpr int kBlurConfirmFrames = 6;
     // Longest wait for AE before a scan.
     static constexpr int kMaxExposureFrames = 12;
+    // The same before continuous AF looks for changes in the scene.
+    static constexpr int kMaxIdleExposureFrames = 30;
 
     explicit FocusControl(ControlDevice* lens) : lens_(lens) {}
 

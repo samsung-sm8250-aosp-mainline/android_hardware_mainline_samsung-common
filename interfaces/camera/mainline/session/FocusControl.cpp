@@ -10,6 +10,7 @@
 #include <linux/videodev2.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <chrono>
 #include <limits>
@@ -37,6 +38,46 @@ constexpr int32_t kSmallMoveDivisor = 8;
 // The coarse scan stops when two positions in a row are this much less sharp
 // than the best one.
 constexpr double kPastPeakRatio = 0.85;
+
+// The sharpest position by a least squares fit through all of `scores`, which
+// is less sensitive to noise than the few samples around the best one. The
+// reciprocal of the sharpness is close to a parabola around the focus.
+std::optional<double> FitPeak(const std::vector<std::pair<int32_t, double>>& scores) {
+    if (scores.size() < 3) return std::nullopt;
+    const auto [first, last] = std::minmax_element(scores.begin(), scores.end());
+    const double center = (first->first + last->first) / 2.0;
+    const double span = (last->first - first->first) / 2.0;
+    if (span <= 0.0) return std::nullopt;
+
+    // Weighted sums of the powers of x, and of those times y.
+    double x_sums[5] = {};
+    double y_sums[3] = {};
+    for (const auto& [position, score] : scores) {
+        if (score <= 0.0) return std::nullopt;
+        const double x = (position - center) / span;
+        const double weight = score * score;
+        double power = weight;
+        for (int i = 0; i < 5; ++i) {
+            x_sums[i] += power;
+            if (i < 3) y_sums[i] += power / score;
+            power *= x;
+        }
+    }
+    const auto determinant = [](const std::array<double, 3>& a, const std::array<double, 3>& b,
+                                const std::array<double, 3>& c) {
+        return a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) +
+               c[0] * (a[1] * b[2] - a[2] * b[1]);
+    };
+    const std::array<double, 3> constant = {x_sums[0], x_sums[1], x_sums[2]};
+    const std::array<double, 3> linear = {x_sums[1], x_sums[2], x_sums[3]};
+    const std::array<double, 3> square = {x_sums[2], x_sums[3], x_sums[4]};
+    const std::array<double, 3> values = {y_sums[0], y_sums[1], y_sums[2]};
+    // Cramer's rule; the common denominator is positive and cancels out.
+    const double b = determinant(constant, values, square);
+    const double a = determinant(constant, linear, values);
+    if (determinant(constant, linear, square) <= 0.0 || a <= 0.0) return std::nullopt;
+    return center + span * std::clamp(-b / (2.0 * a), -1.0, 1.0);
+}
 
 }  // namespace
 
@@ -168,6 +209,7 @@ void FocusControl::BeginFineScan() {
 void FocusControl::LockResult() {
     state_ = State::kIdle;
     lens_state_ = ANDROID_LENS_STATE_STATIONARY;
+    exposure_frames_ = 0;
     // There may be nothing to focus on: do not hunt all the time.
     cooldown_frames_ = focused_ ? kRescanCooldownFrames : 2 * kRescanCooldownFrames;
     blur_frames_ = 0;
@@ -205,27 +247,21 @@ void FocusControl::Rebase(bool rescaled) {
 }
 
 void FocusControl::FinishScan() {
-    const bool at_edge = best_pos_ <= range_->minimum || best_pos_ >= range_->maximum;
+    // Including the fine step next to the end stop.
+    const int32_t margin = (range_->maximum - range_->minimum) / (kCoarseSteps * kFineSteps / 2);
+    const bool at_edge =
+            best_pos_ <= range_->minimum + margin || best_pos_ >= range_->maximum - margin;
     const double ratio = at_edge ? kEdgePeakRatio : kPeakRatio;
     focused_ = coarse_min_score_ <= 0.0 || best_score_ >= coarse_min_score_ * ratio;
     LOG(INFO) << "AF: scan done focused=" << focused_ << " best_pos=" << best_pos_
               << " best=" << best_score_ << " coarse_min=" << coarse_min_score_
               << " edge=" << at_edge;
     locked_sharpness_ = std::max(best_score_, 0.0);
-    // Park at the parabolic peak of the fine samples when it is interior.
+    // Park at the peak of the curve through the fine samples, near the best one.
     int32_t park = best_pos_;
-    for (size_t i = 1; i + 1 < fine_scores_.size(); ++i) {
-        if (fine_scores_[i].first != best_pos_) continue;
-        const double y0 = fine_scores_[i - 1].second;
-        const double y1 = fine_scores_[i].second;
-        const double y2 = fine_scores_[i + 1].second;
-        const double denom = y0 - 2.0 * y1 + y2;
-        if (denom < 0.0) {
-            const double step = fine_scores_[i + 1].first - fine_scores_[i].first;
-            const double offset = std::clamp(0.5 * (y0 - y2) / denom, -1.0, 1.0);
-            park = Quantize(best_pos_ + static_cast<int32_t>(std::lround(offset * step)));
-        }
-        break;
+    if (const auto peak = FitPeak(fine_scores_); peak.has_value()) {
+        park = Quantize(std::clamp(static_cast<int32_t>(std::lround(*peak)), best_pos_ - margin,
+                                   best_pos_ + margin));
     }
     if (park != position_) {
         MoveTo(park);
@@ -330,7 +366,12 @@ void FocusControl::Update(double sharpness, int64_t frame_timestamp_ns, bool exp
             --cooldown_frames_;
             return;
         }
-        if (!exposure_settled) return;
+        // The brightness of some scenes never settles.
+        if (!exposure_settled && exposure_frames_ < kMaxIdleExposureFrames) {
+            ++exposure_frames_;
+            return;
+        }
+        if (exposure_settled) exposure_frames_ = 0;
         if (locked_sharpness_ <= 0.0) {
             locked_sharpness_ = sharpness;
         } else {

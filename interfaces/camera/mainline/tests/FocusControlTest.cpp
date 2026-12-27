@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <random>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -241,6 +243,59 @@ TEST(FocusControlTest, WeakEdgePeakDoesNotLock) {
     }
     EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED);
     EXPECT_EQ(lens.pos(), 323);
+}
+
+TEST(FocusControlTest, PeakNextToEdgeNeedsMoreContrast) {
+    FakeLensControl lens({152, 413, 1, 152});
+    FocusControl af(&lens);
+    af.Start();
+    for (int frame = 0; frame < 200; ++frame) {
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+        // Blurred everywhere, and a little less so one fine step from the end.
+        af.Update(lens.pos() == 400 ? 1.34 : 1.0 + 0.3 * (lens.pos() - 152) / 261.0);
+        if (af.af_state() == ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED) break;
+    }
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED);
+}
+
+TEST(FocusControlTest, FindsPeakInNoise) {
+    std::mt19937 random(1);
+    std::normal_distribution<double> noise(1.0, 0.04);
+    double error = 0.0;
+    constexpr int kScans = 200;
+    for (int scan = 0; scan < kScans; ++scan) {
+        // A dim scene: little contrast, between any two positions of the scan.
+        const int32_t peak = 190 + scan % 27;
+        FakeLensControl lens({152, 413, 1, scan % 2 ? 413 : 152});
+        FocusControl af(&lens);
+        af.Start();
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_AUTO, ANDROID_CONTROL_AF_TRIGGER_START));
+        for (int frame = 0; frame < 200; ++frame) {
+            const double distance = (lens.pos() - peak) / 35.0;
+            af.Update((0.8 + 0.7 / (1.0 + distance * distance)) * noise(random));
+            af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_AUTO));
+            if (af.af_state() != ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN) break;
+        }
+        error += std::abs(lens.pos() - peak);
+    }
+    RecordProperty("mean_error", std::to_string(error / kScans));
+    EXPECT_LT(error / kScans, 6.0);
+}
+
+TEST(FocusControlTest, RescansWhenExposureNeverSettles) {
+    FakeLensControl lens({205, 323, 1, 205});
+    FocusControl af(&lens);
+    af.Start();
+    for (int frame = 0; frame < 300; ++frame) {
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+        af.Update(SharpnessAt(lens.pos(), 230));
+    }
+    ASSERT_NEAR(lens.pos(), 230, 5);
+    for (int frame = 0; frame < 300; ++frame) {
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+        af.Update(SharpnessAt(lens.pos(), 290), 0, /*exposure_settled=*/false);
+    }
+    EXPECT_NEAR(lens.pos(), 290, 5);
 }
 
 TEST(FocusControlTest, MeasureSharpnessPrefersDetail) {

@@ -270,9 +270,11 @@ own thread:
   reports searching. Cameras with a flash run a short precapture sequence, see
   below.
 * Autofocus looks for the most contrast, first over the whole range of the
-  lens until it is past the peak, then around it. It waits for AE before it
-  compares frames and holds AE and AWB while it does. In continuous modes it
-  starts over when the scene changes.
+  lens until it is past the peak, then around it, and moves to the peak of a
+  curve through these positions. Next to either end of the range it takes more
+  contrast to report focus. It waits for AE before it compares frames and holds
+  AE and AWB while it does. In continuous modes it starts over when the scene
+  changes.
 * The `BLACK` and `SOLID_COLOR` test patterns output black frames, JPEGs
   included (camera privacy mode); `SOLID_COLOR` ignores the requested color.
 * Timestamps are the driver's frame timestamps converted to
