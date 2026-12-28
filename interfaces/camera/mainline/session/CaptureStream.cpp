@@ -94,7 +94,7 @@ CaptureStream::CaptureStream(std::unique_ptr<VideoDevice> device,
       controls_(sensor_),
       focus_control_(pipeline_ != nullptr ? pipeline_->lens() : nullptr),
       isp_(black_level, ccm, std::move(tuning)),
-      isp_3a_(sensor_, ae_target.value_or(Isp3A::kTargetLuminance)) {}
+      isp_3a_(sensor_, ae_target.value_or(Isp3A::kTargetLuminance), isp_.tuning()) {}
 
 CaptureStream::~CaptureStream() {
     Stop();
@@ -153,7 +153,10 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
         }
         if (raw_ && gpu_clock_.has_value()) gpu_clock_->Raise();
         // Only a sensor of its own has a frame length to change.
-        if (raw_) isp_3a_.Start(pipeline_ != nullptr ? mode_.size.height : 0);
+        if (raw_) {
+            isp_3a_.Start(pipeline_ != nullptr ? mode_.size.height : 0, interval_.ToNanoseconds(),
+                          Now(CLOCK_MONOTONIC));
+        }
         focus_control_.Start();
         LOG(INFO) << device_->Info().name << ": capturing " << FourccToString(mode_.fourcc) << " "
                   << frame_size_.width << "x" << frame_size_.height << " at "
@@ -222,6 +225,7 @@ bool CaptureStream::Convert(const CapturedFrame& frame, I420Image* image) {
     IspOptions options = view_;
     options.gain = isp_3a_.gain_factor();
     options.analogue_gain = isp_3a_.analogue_gain();
+    options.sensitivity = isp_3a_.sensitivity();
     if (focus_control_.has_lens() && !still_capture_) {
         const auto width = static_cast<float>(frame_size_.width);
         const auto height = static_cast<float>(frame_size_.height);
@@ -270,6 +274,7 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, 
     for (int attempt = 0; attempt <= kMaxSkippedFrames; ++attempt) {
         auto frame = device_->DequeueFrame(timeout);
         if (!frame.ok()) return frame.error();
+        if (raw_) isp_3a_.BeginFrame(frame->timestamp_ns, Now(CLOCK_MONOTONIC));
 
         if (frame->timestamp_ns > 0 && frame->timestamp_ns < not_before_ns &&
             stale++ < kMaxStaleFrames) {
@@ -277,6 +282,7 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, 
             // settle time, instead of metering only the pre-flash.
             if (raw_ && frame->timestamp_ns >= not_before_ns - FlashControl::kSettleNs &&
                 Convert(*frame, image)) {
+                isp_3a_.Hurry();
                 isp_3a_.Update(isp_.stats());
             }
             if (auto queued = device_->QueueFrame(frame->index); !queued.ok()) {

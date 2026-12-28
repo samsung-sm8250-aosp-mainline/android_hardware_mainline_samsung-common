@@ -346,6 +346,7 @@ class VulkanIsp : public GpuIsp {
         limited_ = job.budget_ms > 0.0;
         // What was denoised now is the history of the next frame.
         history_gains_ = job.gains;
+        history_sensitivity_ = job.sensitivity;
         std::copy(std::begin(params_->work), std::end(params_->work), old_work_.begin());
         has_history_ = effort > 0;
         turn_ ^= 1;
@@ -579,13 +580,19 @@ class VulkanIsp : public GpuIsp {
         p.black = static_cast<float>(job.black);
         p.max_count = static_cast<float>(std::clamp(look.max_frames, 1, 250));
         const double range = job.white - job.black;
+        // Only the exposure and the gains; the rest is up to level.comp.
+        const double brighter = job.sensitivity > 0.0 && history_sensitivity_ > 0.0
+                                        ? job.sensitivity / history_sensitivity_
+                                        : 1.0;
         for (int i = 0; i < 4; ++i) {
             const auto bayer = job.bayer.pattern[i];
             const int color = bayer == BayerColor::kRed ? 0 : bayer == BayerColor::kBlue ? 2 : 1;
             const double gain = job.gains[color] / range;
             p.gain[i] = static_cast<float>(gain);
-            p.regain[i] = static_cast<float>(
-                    has_history_ ? job.gains[color] / std::max(history_gains_[color], 1e-3) : 1.0);
+            p.regain[i] =
+                    static_cast<float>(has_history_ ? brighter * job.gains[color] /
+                                                              std::max(history_gains_[color], 1e-3)
+                                                    : 1.0);
             p.shot[i] = static_cast<float>(look.noise_shot * gain);
             p.read[i] = static_cast<float>(look.noise_read * gain * gain);
             for (int k = 0; k < Rendering::kLensPoints; ++k) p.lens[k][i] = look.lens[k][color];
@@ -1177,6 +1184,7 @@ class VulkanIsp : public GpuIsp {
     // The other ones hold the previous frame, which had these gains.
     bool has_history_ = false;
     std::array<double, 3> history_gains_ = {1.0, 1.0, 1.0};
+    double history_sensitivity_ = 0.0;
     std::array<int32_t, 4> old_work_ = {};
     std::array<Output, kOutputs> outputs_;
     // By file descriptor.

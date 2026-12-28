@@ -6,13 +6,19 @@
 #include <linux/videodev2.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
+#include <memory>
+#include <numbers>
 #include <random>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include "isp/BayerFormat.h"
+#include "isp/FlickerDetector.h"
 #include "isp/Isp3A.h"
 #include "isp/SoftIsp.h"
 #include "tests/FakeVideoDevice.h"
@@ -359,6 +365,36 @@ TEST(SoftIspBlackLevelTest, Applied) {
     EXPECT_LT(image.y()[0], 32);
 }
 
+TEST_F(SoftIspTest, RowStatistics) {
+    // Noise around the black level, brighter light in one corner.
+    constexpr int kWidth = 1024, kHeight = 768;
+    CaptureFormat format = {
+            .fourcc = V4L2_PIX_FMT_SGRBG10, .width = kWidth, .height = kHeight, .planes = {{}}};
+    std::vector<uint16_t> samples(kWidth * kHeight);
+    std::mt19937 random(1);
+    std::normal_distribution<double> noise(0.0, 12.0);
+    const double red = 0.5, blue = 0.7;
+    for (int y = 0; y < kHeight; ++y) {
+        for (int x = 0; x < kWidth; ++x) {
+            const double light = x < 256 && y < 256 ? 300.0 : 4.0;
+            const double color = y % 2 == 0 && x % 2 == 1   ? red
+                                 : y % 2 == 1 && x % 2 == 0 ? blue
+                                                            : 1;
+            samples[y * kWidth + x] =
+                    static_cast<uint16_t>(std::lround(64.0 + light * color + noise(random)));
+        }
+    }
+    CapturedFrame frame;
+    frame.planes.push_back({.data = reinterpret_cast<const uint8_t*>(samples.data()),
+                            .bytes_used = samples.size() * 2});
+    SoftIsp isp(64);
+    I420Image image;
+    ASSERT_TRUE(isp.Process(format, frame, {}, &image));
+    const IspStats& stats = isp.stats();
+    ASSERT_GE(stats.rows.size(), 16u);
+    EXPECT_GT(stats.rows.front(), 2.0f * stats.rows.back());
+}
+
 IspStats Stats(double luminance, double saturated = 0.0) {
     return {.valid = true,
             .red = luminance,
@@ -369,6 +405,8 @@ IspStats Stats(double luminance, double saturated = 0.0) {
 
 class Isp3ATest : public ::testing::Test {
   protected:
+    static constexpr int64_t kFrameNs = 33'333'333;
+
     void SetUp() override {
         sensor_.controls()[V4L2_CID_EXPOSURE] = 100;
         sensor_.ranges()[V4L2_CID_EXPOSURE] = {4, 1000, 1, 100};
@@ -377,229 +415,417 @@ class Isp3ATest : public ::testing::Test {
         isp_3a_.Start();
     }
 
-    // Feeds the same statistics until AE has applied a change and waited
-    // for it.
-    void Step(const IspStats& stats) {
-        for (int i = 0; i <= Isp3A::kSettleFrames; ++i) isp_3a_.Update(stats);
+    // A frame with these statistics.
+    void Frame(const IspStats& stats) {
+        now_ns_ += kFrameNs;
+        isp_3a_.BeginFrame(now_ns_, now_ns_);
+        isp_3a_.Update(stats);
+    }
+    // Frames of a scene that reaches the target with this exposure, in lines at
+    // the lowest gain. The brightness of the last one, relative to the target.
+    double Settle(double needed, int frames = 60, IspStats stats = Stats(0.0)) {
+        double brightness = 0.0;
+        for (int i = 0; i < frames; ++i) {
+            now_ns_ += kFrameNs;
+            isp_3a_.BeginFrame(now_ns_, now_ns_);
+            const double total = exposure() * gain() / 128.0;
+            const double light = std::min(Isp3A::kTargetLuminance * total / needed, 0.95);
+            stats.red = stats.green = stats.blue = light;
+            isp_3a_.Update(stats);
+            brightness = light * isp_3a_.params().digital_gain / Isp3A::kTargetLuminance;
+        }
+        return brightness;
     }
 
     int32_t exposure() { return *sensor_.GetControl(V4L2_CID_EXPOSURE); }
     int32_t gain() { return *sensor_.GetControl(V4L2_CID_ANALOGUE_GAIN); }
 
+    int64_t now_ns_ = 1'000'000'000;
     FakeVideoDevice sensor_{FakeVideoDevice::UvcInfo("v4l-subdev0", "/sys/devices/test"), {}};
     Isp3A isp_3a_{&sensor_};
 };
 
 TEST_F(Isp3ATest, LowerTargetReducesExposure) {
-    Isp3A controller(&sensor_, 0.20);
-    controller.Start();
-    controller.Update(Stats(0.20));
-    EXPECT_EQ(exposure(), 100);
-    controller.Update(Stats(0.24));
-    EXPECT_LT(exposure(), 100);
+    const auto exposure_for = [&](double target) {
+        SetUp();
+        Isp3A controller(&sensor_, target);
+        controller.Start();
+        for (int i = 0; i < 60; ++i) {
+            now_ns_ += kFrameNs;
+            controller.BeginFrame(now_ns_, now_ns_);
+            controller.Update(Stats(0.24 * exposure() / 400.0));
+        }
+        return exposure();
+    };
+    EXPECT_NEAR(exposure_for(0.24), 400, 12);
+    EXPECT_NEAR(exposure_for(0.12), 200, 6);
 }
 
 TEST_F(Isp3ATest, GrayWorld) {
     isp_3a_.SetLocks(/*ae=*/true, /*awb=*/false);
-    isp_3a_.Update({.valid = true, .red = 0.1, .green = 0.2, .blue = 0.4});
+    Frame({.valid = true, .red = 0.1, .green = 0.2, .blue = 0.4});
     // Gray world would give 2.0 / 0.5; the locus clamp caps the ratio at 3.
     EXPECT_NEAR(isp_3a_.params().red_gain, 1.732, 0.001);
     EXPECT_NEAR(isp_3a_.params().blue_gain, 0.577, 0.001);
     // Then gradually.
-    isp_3a_.Update({.valid = true, .red = 0.2, .green = 0.2, .blue = 0.2});
+    Frame({.valid = true, .red = 0.2, .green = 0.2, .blue = 0.2});
     EXPECT_GT(isp_3a_.params().red_gain, 1.0);
-    EXPECT_LT(isp_3a_.params().red_gain, 2.0);
+    EXPECT_LT(isp_3a_.params().red_gain, 1.732);
 }
 
 TEST_F(Isp3ATest, ConvergedDoesNothing) {
-    isp_3a_.Update(Stats(Isp3A::kTargetLuminance * 1.05));
+    for (int i = 0; i < 10; ++i) Frame(Stats(Isp3A::kTargetLuminance));
+    // Little changes are not worth it.
+    for (int i = 0; i < 30; ++i) Frame(Stats(Isp3A::kTargetLuminance * 1.08));
     EXPECT_EQ(exposure(), 100);
     EXPECT_EQ(gain(), 128);
     EXPECT_EQ(isp_3a_.params().digital_gain, 1.0);
 }
 
 TEST_F(Isp3ATest, DarkRaisesExposureThenGain) {
-    Step(Stats(Isp3A::kTargetLuminance / 4));
-    EXPECT_GT(exposure(), 100);
+    Settle(400.0);
+    EXPECT_NEAR(exposure(), 400, 12);
     EXPECT_EQ(gain(), 128);
 
     // Pitch dark: exposure, then gain, then digital gain run out.
-    for (int i = 0; i < 20; ++i) Step(Stats(0.001));
+    Settle(1e6);
     EXPECT_EQ(exposure(), 1000);
     EXPECT_EQ(gain(), 1024);
-    EXPECT_DOUBLE_EQ(isp_3a_.params().digital_gain, Isp3A::kMaxDigitalGain);
+    EXPECT_NEAR(isp_3a_.params().digital_gain, Isp3A::kMaxDigitalGain, 0.1);
 }
 
 TEST_F(Isp3ATest, DarkScenesStayDarker) {
-    // What AE makes of a scene that needs this much of the longest exposure.
-    const auto settle = [&](double needed) {
-        double luminance = 0.0;
-        for (int i = 0; i < 30; ++i) {
-            const double total = exposure() / 1000.0 * gain() / 128.0;
-            luminance = Isp3A::kTargetLuminance * total / needed;
-            Step(Stats(std::min(luminance, 0.9)));
-        }
-        return luminance * isp_3a_.params().digital_gain / Isp3A::kTargetLuminance;
-    };
-    EXPECT_NEAR(settle(0.5), 1.0, 0.16);
-    const double dark = settle(20.0);
+    EXPECT_NEAR(Settle(500.0), 1.0, 0.04);
+    const double dark = Settle(20000.0);
     EXPECT_GT(dark, 0.6);
     EXPECT_LT(dark, 0.9);
 }
 
 TEST_F(Isp3ATest, ClippedLowersExposure) {
-    Step(Stats(Isp3A::kTargetLuminance, /*saturated=*/0.3));
+    for (int i = 0; i < 10; ++i) Frame(Stats(Isp3A::kTargetLuminance, /*saturated=*/0.3));
     EXPECT_LT(exposure(), 100);
-}
-
-TEST_F(Isp3ATest, WaitsForChangesToShow) {
-    isp_3a_.Update(Stats(Isp3A::kTargetLuminance / 4));
-    const int32_t changed = exposure();
-    EXPECT_NE(changed, 100);
-    // The next frames still show the old exposure.
-    isp_3a_.Update(Stats(Isp3A::kTargetLuminance / 4));
-    EXPECT_EQ(exposure(), changed);
 }
 
 TEST_F(Isp3ATest, Locked) {
     isp_3a_.SetLocks(true, true);
-    isp_3a_.Update({.valid = true, .red = 0.01, .green = 0.02, .blue = 0.04});
+    for (int i = 0; i < 5; ++i) Frame({.valid = true, .red = 0.01, .green = 0.02, .blue = 0.04});
     EXPECT_EQ(exposure(), 100);
     EXPECT_EQ(isp_3a_.params().red_gain, 1.0);
 }
 
 TEST_F(Isp3ATest, HighlightProtection) {
-    IspStats stats = Stats(Isp3A::kTargetLuminance / 4);
-    Step(stats);
+    Settle(400.0);
     const int32_t unprotected = exposure();
     // Highlights hold the exposure back, but not down in the dark.
-    SetUp();
+    IspStats stats = Stats(0.0);
     stats.highlight = 0.99;
-    Step(stats);
-    EXPECT_GT(exposure(), 100);
+    SetUp();
+    Settle(400.0, 60, stats);
+    EXPECT_GT(exposure(), 150);
     EXPECT_LT(exposure(), unprotected);
 
     // Bright enough to see something: highlights win.
     SetUp();
-    stats = Stats(Isp3A::kTargetLuminance / 1.8);
-    stats.highlight = 0.99;
-    Step(stats);
-    EXPECT_EQ(exposure(), 100);
-}
+    Settle(180.0, 60, stats);
+    EXPECT_NEAR(exposure(), 100, 5);
 
-TEST_F(Isp3ATest, SpotIgnoresHighlights) {
+    // Not over what the user chose.
+    SetUp();
     isp_3a_.SetSpotMetering(/*spot=*/true, /*changed=*/true);
     EXPECT_FALSE(isp_3a_.converged());
-    IspStats stats = Stats(Isp3A::kTargetLuminance / 1.8);
-    stats.highlight = 0.99;
-    Step(stats);
-    EXPECT_GT(exposure(), 100);
+    Settle(180.0, 60, stats);
+    EXPECT_NEAR(exposure(), 180, 6);
 }
 
 TEST_F(Isp3ATest, CompensationAppliesAtOnce) {
     // Also with AE locked, as Android defines it.
     isp_3a_.SetLocks(/*ae=*/true, /*awb=*/true);
-    isp_3a_.SetAeCompensation(1.0);
-    EXPECT_EQ(exposure(), 200);
-    isp_3a_.SetAeCompensation(1.0);
-    EXPECT_EQ(exposure(), 200);
-    isp_3a_.SetAeCompensation(-1.0);
-    EXPECT_EQ(exposure(), 50);
-    isp_3a_.SetAeCompensation(0.0);
-    EXPECT_EQ(exposure(), 100);
+    const auto expect = [&](double ev, int32_t expected) {
+        isp_3a_.SetAeCompensation(ev);
+        Frame(Stats(0.1));
+        EXPECT_NEAR(exposure(), expected, 1) << ev;
+    };
+    expect(1.0, 200);
+    expect(1.0, 200);
+    expect(-1.0, 50);
+    expect(0.0, 100);
 }
 
-TEST_F(Isp3ATest, Converges) {
-    for (int i = 0; i < 40 && !isp_3a_.converged(); ++i) {
-        // A scene that reaches the target at three times the exposure.
-        isp_3a_.Update(Stats(Isp3A::kTargetLuminance * exposure() / 300.0));
-    }
-    EXPECT_TRUE(isp_3a_.converged());
-    EXPECT_NEAR(exposure(), 300, 45);
+TEST_F(Isp3ATest, CenterMetering) {
+    IspStats stats = Stats(Isp3A::kTargetLuminance);
+    stats.metering_weight = 2.0;
+    for (int i = 0; i < 10; ++i) Frame(stats);
+    EXPECT_LT(exposure(), 100);
 }
 
-// A sensor whose exposure is limited by its frame length, like real ones.
-class FrameLengthSensor : public ControlDevice {
+// A sensor like real ones: the exposure is limited by the length of its frames,
+// and what it is told applies to the frame after the next one that it starts to
+// read, as that one is already being exposed.
+class RealSensor : public ControlDevice {
   public:
+    struct Setting {
+        int32_t exposure = 100;
+        int32_t gain = 16;
+    };
+
+    // It is told things so long after the end of a frame.
+    explicit RealSensor(int64_t frame_ns = 33'333'333, int64_t told_after_ns = 500'000)
+        : told_after_ns(told_after_ns), frame_ns_(frame_ns) {}
+
     bool HasControl(uint32_t id) override { return GetControlRange(id).has_value(); }
     std::optional<int32_t> GetControl(uint32_t id) override {
         if (id == V4L2_CID_VBLANK) return vblank;
-        if (id == V4L2_CID_EXPOSURE) return exposure;
-        if (id == V4L2_CID_ANALOGUE_GAIN) return gain;
+        if (id == V4L2_CID_EXPOSURE) return told.exposure;
+        if (id == V4L2_CID_ANALOGUE_GAIN) return told.gain;
         return std::nullopt;
     }
     bool SetControl(uint32_t id, int32_t value) override {
         if (id == V4L2_CID_VBLANK) {
             vblank = value;
-            exposure = std::min(exposure, kHeight + vblank - 10);
+            told.exposure = std::min(told.exposure, kHeight + vblank - 10);
         } else if (id == V4L2_CID_EXPOSURE) {
             EXPECT_LE(value, kHeight + vblank - 10);
-            exposure = value;
+            told.exposure = value;
         } else {
-            gain = value;
+            told.gain = value;
         }
         return true;
     }
     std::optional<ControlRange> GetControlRange(uint32_t id) override {
         if (id == V4L2_CID_VBLANK) return ControlRange{100, 60000, 1, 100};
         if (id == V4L2_CID_EXPOSURE) return ControlRange{4, kHeight + vblank - 10, 1, 100};
-        if (id == V4L2_CID_ANALOGUE_GAIN) return ControlRange{16, 128, 1, 16};
+        if (id == V4L2_CID_ANALOGUE_GAIN) return ControlRange{16, 256, 1, 16};
         return std::nullopt;
+    }
+
+    // Until the next frame ends. What it shows is in `shown`.
+    void NextFrame() {
+        now_ns += frame_ns_ * (kHeight + vblank) / (kHeight + 100);
+        shown = next_[0];
+        next_[0] = next_[1];
+        // Telling it takes a moment as well.
+        const bool in_time = told_after_ns + 2'000'000 <= frame_ns_ * vblank / (kHeight + 100);
+        (in_time ? next_[0] : next_[1]) = told;
+        if (in_time) next_[1] = told;
     }
 
     static constexpr int32_t kHeight = 900;
     int32_t vblank = 100;
-    int32_t exposure = 100;
-    int32_t gain = 16;
+    Setting told;
+    Setting shown;
+    int64_t now_ns = 5'000'000'000;
+    const int64_t told_after_ns;
+
+  private:
+    const int64_t frame_ns_;
+    Setting next_[2];
 };
 
-TEST(Isp3AFrameLengthTest, LongerFramesOnlyWhenAllowed) {
-    FrameLengthSensor sensor;
+// The brightness of what comes out, over some frames.
+std::vector<double> Watch(RealSensor* sensor, Isp3A* isp_3a, double needed, int frames) {
+    std::vector<double> result;
+    for (int i = 0; i < frames; ++i) {
+        sensor->NextFrame();
+        isp_3a->BeginFrame(sensor->now_ns, sensor->now_ns + sensor->told_after_ns);
+        const double total = sensor->shown.exposure * sensor->shown.gain / 16.0;
+        const double light = std::min(Isp3A::kTargetLuminance * total / needed, 0.95);
+        isp_3a->Update(Stats(light));
+        result.push_back(light * isp_3a->params().digital_gain / Isp3A::kTargetLuminance);
+    }
+    return result;
+}
+
+TEST(Isp3ASensorTest, LongerFramesOnlyWhenAllowed) {
+    RealSensor sensor;
     Isp3A isp_3a(&sensor);
-    isp_3a.Start(FrameLengthSensor::kHeight);
-    for (int i = 0; i < 60; ++i) isp_3a.Update(Stats(0.001));
+    isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+    Watch(&sensor, &isp_3a, 1e7, 60);
     EXPECT_EQ(sensor.vblank, 100);
-    EXPECT_EQ(sensor.exposure, 990);
-    EXPECT_EQ(sensor.gain, 128);
+    // No less than all there is, although it is not a multiple of the period.
+    EXPECT_EQ(sensor.told.exposure, 990);
+    EXPECT_EQ(sensor.told.gain, 256);
 
     // From 30 down to 15 fps.
     isp_3a.SetMaxFrameScale(2.0);
-    for (int i = 0; i < 60; ++i) isp_3a.Update(Stats(0.001));
+    Watch(&sensor, &isp_3a, 1e7, 60);
     EXPECT_EQ(sensor.vblank, 1100);
-    EXPECT_EQ(sensor.exposure, 1990);
+    EXPECT_EQ(sensor.told.exposure, 1990);
     EXPECT_DOUBLE_EQ(isp_3a.frame_scale(), 2.0);
 
     // A fixed frame rate is back at once.
     isp_3a.SetMaxFrameScale(1.0);
+    Watch(&sensor, &isp_3a, 1e7, 1);
     EXPECT_EQ(sensor.vblank, 100);
-    EXPECT_EQ(sensor.exposure, 990);
+    EXPECT_EQ(sensor.told.exposure, 990);
     EXPECT_DOUBLE_EQ(isp_3a.frame_scale(), 1.0);
 
     // And so it is with enough light.
     isp_3a.SetMaxFrameScale(2.0);
-    for (int i = 0; i < 60; ++i) isp_3a.Update(Stats(0.001));
+    Watch(&sensor, &isp_3a, 1e7, 60);
     EXPECT_EQ(sensor.vblank, 1100);
-    for (int i = 0; i < 60; ++i) isp_3a.Update(Stats(0.9));
+    Watch(&sensor, &isp_3a, 500.0, 60);
     EXPECT_EQ(sensor.vblank, 100);
-    EXPECT_EQ(sensor.gain, 16);
+    EXPECT_EQ(sensor.told.gain, 16);
 }
 
-TEST_F(Isp3ATest, CenterMetering) {
-    IspStats stats = Stats(Isp3A::kTargetLuminance);
-    stats.metering_weight = 2.0;
-    Step(stats);
-    EXPECT_LT(exposure(), 100);
+TEST(Isp3ASensorTest, ReachesTheTargetWithoutPassingIt) {
+    for (const int fps : {30, 60, 120}) {
+        const int64_t frame_ns = 1'000'000'000 / fps;
+        for (const double needed : {15.0, 700.0, 3000.0, 9000.0}) {
+            RealSensor sensor(frame_ns);
+            Isp3A isp_3a(&sensor);
+            isp_3a.Start(RealSensor::kHeight, frame_ns, sensor.now_ns);
+            // At once when it starts.
+            EXPECT_NEAR(Watch(&sensor, &isp_3a, needed, 16).back(), 0.85, 0.25)
+                    << fps << " fps, " << needed;
+            const double level = Watch(&sensor, &isp_3a, needed, 60).back();
+            // Then the light changes, both ways.
+            for (const double change : {4.0, 0.25}) {
+                const auto seen = Watch(&sensor, &isp_3a, needed * change, fps);
+                for (size_t i = 1; i < seen.size(); ++i) {
+                    // Never a step back, and none that is visible.
+                    const double step = std::log2(seen[i] / seen[i - 1]);
+                    EXPECT_GT(change > 1.0 ? step : -step, -0.03)
+                            << fps << " fps, " << needed << ", frame " << i;
+                    if (seen[i - 1] < 3.9) EXPECT_LT(std::abs(step), 0.75);
+                }
+                EXPECT_NEAR(std::log2(seen.back() / level), 0.0, 0.35);
+                Watch(&sensor, &isp_3a, needed, 2 * fps);
+            }
+        }
+    }
+}
+
+TEST(Isp3ASensorTest, DigitalGainFollowsTheSensor) {
+    // So dark that all gains are in use: when they change, the frames that still
+    // show the old ones get the old digital gain.
+    for (const int64_t told_after_ns : {500'000, 9'000'000, 30'000'000}) {
+        RealSensor sensor(33'333'333, told_after_ns);
+        Isp3A isp_3a(&sensor);
+        isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+        Watch(&sensor, &isp_3a, 60000.0, 60);
+        EXPECT_GT(isp_3a.params().digital_gain, 1.5);
+        isp_3a.SetLocks(/*ae=*/true, /*awb=*/true);
+        const double before = Watch(&sensor, &isp_3a, 60000.0, 1).back();
+        isp_3a.SetAeCompensation(-3.0);
+        for (const double seen : Watch(&sensor, &isp_3a, 60000.0, 6)) {
+            const double change = seen / before;
+            EXPECT_TRUE(std::abs(change - 1.0) < 0.02 || std::abs(change - 0.125) < 0.005)
+                    << change;
+        }
+        EXPECT_NEAR(Watch(&sensor, &isp_3a, 60000.0, 1).back() / before, 0.125, 0.005);
+    }
+}
+
+TEST(Isp3ASensorTest, SteadyInSteadyLight) {
+    RealSensor sensor;
+    Isp3A isp_3a(&sensor);
+    isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+    for (const double needed : {333.0, 600.0, 2500.0, 20000.0}) {
+        Watch(&sensor, &isp_3a, needed, 90);
+        const RealSensor::Setting setting = sensor.told;
+        for (int i = 0; i < 90; ++i) {
+            // Some noise.
+            Watch(&sensor, &isp_3a, needed * (i % 3 == 0 ? 1.04 : 0.98), 1);
+            EXPECT_EQ(sensor.told.exposure, setting.exposure) << needed;
+            EXPECT_EQ(sensor.told.gain, setting.gain) << needed;
+        }
+        EXPECT_TRUE(isp_3a.converged());
+    }
+}
+
+TEST(Isp3ASensorTest, ExposesForWholePeriodsOfTheLight) {
+    // A line takes 33.3 us, so 250 of them a period at 120 Hz.
+    for (const double needed : {260.0, 420.0, 600.0, 950.0}) {
+        RealSensor sensor;
+        Isp3A isp_3a(&sensor);
+        isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+        EXPECT_NEAR(Watch(&sensor, &isp_3a, needed, 60).back(), 1.0, 0.04);
+        const int turns = static_cast<int>(std::lround(sensor.told.exposure / 250.0));
+        EXPECT_GE(turns, 1);
+        EXPECT_NEAR(sensor.told.exposure, turns * 250, 1) << needed;
+    }
+    // In sunlight, less than one.
+    RealSensor sensor;
+    Isp3A isp_3a(&sensor);
+    isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+    Watch(&sensor, &isp_3a, 100.0, 60);
+    EXPECT_NEAR(sensor.told.exposure, 100, 3);
+}
+
+TEST(Isp3ASensorTest, KeepsTheBrightnessOverRestarts) {
+    RealSensor sensor;
+    Isp3A isp_3a(&sensor);
+    isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+    Watch(&sensor, &isp_3a, 3000.0, 60);
+    isp_3a.Stop();
+    sensor.told = {};
+    isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+    EXPECT_GT(sensor.told.exposure * sensor.told.gain / 16.0, 2000.0);
+}
+
+// The brightness of rows under a lamp that flickers `hz` times per second.
+std::vector<float> Bands(double hz, double strength, double exposure_s, double end_s,
+                         double readout_s, double noise, std::mt19937* random) {
+    std::normal_distribution<double> error(1.0, noise);
+    std::vector<float> rows(250);
+    const double turns = std::numbers::pi * hz * exposure_s;
+    const double left = strength * std::sin(turns) / turns;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const double at = end_s - readout_s + readout_s * i / rows.size() - exposure_s / 2.0;
+        // A scene that is brighter at the top.
+        rows[i] = static_cast<float>(0.2 * (1.5 - 1.0 * i / rows.size()) * error(*random) *
+                                     (1.0 + left * std::cos(2.0 * std::numbers::pi * hz * at)));
+    }
+    return rows;
+}
+
+TEST(FlickerDetectorTest, TellsTheFrequencies) {
+    std::mt19937 random(1);
+    for (const double fps : {30.0, 24.0, 15.0}) {
+        for (const double hz : {100.0, 120.0, 0.0}) {
+            FlickerDetector detector;
+            for (int i = 0; i < 90; ++i) {
+                const double at = 1000.0 + i / fps;
+                detector.Update(Bands(std::max(hz, 1.0), hz > 0.0 ? 0.4 : 0.0, 1.0 / 120.0, at,
+                                      0.030, 0.003, &random),
+                                static_cast<int64_t>(at * 1e9), 30e6);
+            }
+            EXPECT_EQ(detector.frequency(), hz == 100.0 ? 100.0 : 120.0) << hz << ", " << fps;
+        }
+    }
+}
+
+TEST(FlickerDetectorTest, MovementIsNoFlicker) {
+    std::mt19937 random(1);
+    std::uniform_real_distribution<double> step(-0.02, 0.05);
+    FlickerDetector detector;
+    double position = 0.0;
+    for (int i = 0; i < 600; ++i) {
+        position += step(random);
+        std::vector<float> rows(250);
+        for (size_t k = 0; k < rows.size(); ++k) {
+            const double at = 1.0 * k / rows.size() + position;
+            rows[k] = static_cast<float>(0.2 + 0.1 * std::sin(19.0 * at) +
+                                         0.05 * std::sin(43.0 * at));
+        }
+        detector.Update(rows, 1'000'000'000 + i * 33'333'333ll, 30e6);
+    }
+    EXPECT_EQ(detector.frequency(), 120.0);
 }
 
 TEST(Isp3AWithoutSensorTest, DigitalGainOnly) {
-    Isp3A isp_3a(nullptr);
-    isp_3a.Start();
-    isp_3a.Update(Stats(Isp3A::kTargetLuminance / 2));
-    EXPECT_GT(isp_3a.params().digital_gain, 1.0);
-    Isp3A bright(nullptr);
-    bright.Start();
-    bright.Update(Stats(Isp3A::kTargetLuminance * 2));
-    EXPECT_LT(bright.params().digital_gain, 1.0);
+    const auto gain_for = [](double luminance) {
+        Isp3A isp_3a(nullptr);
+        isp_3a.Start();
+        for (int i = 1; i <= 60; ++i) {
+            isp_3a.BeginFrame(i * 33'333'333ll, i * 33'333'333ll);
+            isp_3a.Update(Stats(luminance));
+        }
+        return isp_3a.params().digital_gain;
+    };
+    EXPECT_NEAR(gain_for(Isp3A::kTargetLuminance / 2), 2.0, 0.1);
+    EXPECT_NEAR(gain_for(Isp3A::kTargetLuminance * 2), 0.5, 0.05);
 }
 
 }  // namespace

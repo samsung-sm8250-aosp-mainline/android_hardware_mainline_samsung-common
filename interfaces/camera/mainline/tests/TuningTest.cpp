@@ -96,6 +96,17 @@ TEST(TuningTest, Noise) {
     EXPECT_LT(dark.sharpen, bright.sharpen);
 }
 
+TEST(TuningTest, Readout) {
+    const auto tuning =
+            Tuning::Parse("readout 3024 30 27\nreadout 2268 30 21\nreadout 2268 60 9\n");
+    ASSERT_NE(tuning, nullptr);
+    EXPECT_DOUBLE_EQ(tuning->ReadoutMs(3024, 30.0), 27.0);
+    EXPECT_DOUBLE_EQ(tuning->ReadoutMs(2268, 24.0), 21.0);
+    EXPECT_DOUBLE_EQ(tuning->ReadoutMs(2268, 60.02), 9.0);
+    EXPECT_DOUBLE_EQ(tuning->ReadoutMs(2268, 120.0), 0.0);
+    EXPECT_DOUBLE_EQ(tuning->ReadoutMs(1134, 30.0), 0.0);
+}
+
 TEST(TuningTest, RejectsBadFiles) {
     for (const std::string& text : {
                  std::string("whatever 1\n"),
@@ -112,6 +123,8 @@ TEST(TuningTest, RejectsBadFiles) {
                  std::string("tone 1.5 0 0 0 0 0 0\n"),
                  std::string("tone 3 -2 0 0 0 0 0\n"),
                  std::string("tone -1 0 0 0 -2 0 0\n"),
+                 // Longer than the frame.
+                 std::string("readout 3024 30 40\n"),
                  // Not all colours, an unknown one, and an absurd gain.
                  Lens("red", "2000 9000", "2"),
                  Lens("pink", "2000 9000", "2"),

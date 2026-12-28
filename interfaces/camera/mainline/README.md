@@ -324,14 +324,23 @@ drive:
   illuminant locus, smoothed;
 * auto exposure: towards the configured center-weighted luminance, or that of
   the AE region, with highlight protection (which leaves at least half of the
-  target, and does not apply to an AE region), with the sensor's `V4L2_CID_EXPOSURE`
-  first (within the current frame length, so the frame rate is kept), then
-  `V4L2_CID_ANALOGUE_GAIN` (or `V4L2_CID_GAIN`, taking its minimum as 1x),
-  then up to 4x digital gain. From 2x digital gain or 16x in total on, frames
-  get longer through `V4L2_CID_VBLANK`, down to the lower end of the AE target
-  fps range. Above 4x gain, the target gets lower by up to a third.
-  Exposure compensation applies at once, also while AE is locked. It waits two frames after each change for it
-  to show. Without such controls, only digital gain is used.
+  target, and does not apply to an AE region), with the sensor's
+  `V4L2_CID_EXPOSURE` first (within the current frame length, so the frame rate
+  is kept), then `V4L2_CID_ANALOGUE_GAIN` (or `V4L2_CID_GAIN`, taking its
+  minimum as 1x), then up to 4x digital gain. From 2x digital gain or 16x in
+  total on, frames get longer through `V4L2_CID_VBLANK`, down to the lower end
+  of the AE target fps range. Above 4x gain, the target gets lower by up to a
+  third. Without such controls, only digital gain is used.
+
+AE gets to its target gradually, within about half a second, and ignores
+changes of less than 0.2 EV. Exposure compensation applies at once, also while
+AE is locked. A sensor applies what it is told two or three frames later: which
+frame shows it follows from the time it was told, the frame duration and the
+readout time, so that digital gain changes with the very same frame.
+
+Exposure times are multiples of the period of mains powered light, 1/120 s, or
+1/100 s once the image shows bands that move like those of 50 Hz mains. When a
+frame is too short for one period, as at 120 fps, bands can not be avoided.
 
 AE and AWB locks freeze them. Capture modes are picked as for other cameras,
 so preview usually runs from a binned mode; full resolution still captures
@@ -394,6 +403,7 @@ neutral, and noise reduction assumes an average sensor.
 | `matrix_dark <9 numbers>` | The same with a lot of gain: takes over between 8x and 16x. |
 | `tone <7 numbers>` | Tone curve. With `x` as the square root of linear light, it is `(t0 x + t1 x^2 + t2 x^3 + t3 x^4) / (1 + t4 x + t5 x^2 + t6 x^3)`. |
 | `lens <red\|green\|blue> <from> <to> <221 numbers>` | Gains against lens shading, 17 in each of 13 rows from the top left to the bottom right of the 4:3 field of view, for a range of colour temperatures. Modes are expected to show its whole width, and the middle of its height. |
+| `readout <height> <fps> <ms>` | Time to read all rows of modes with this height, up to this frame rate, for sensors that take longer than frame length and blanking tell. |
 | `lens_dark <exponent>` | Power of these gains that remains with a lot of gain, 0 to 1. |
 
 After changing a shader run `isp/shaders/generate.sh`, which needs `glslc`.

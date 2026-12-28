@@ -108,6 +108,9 @@ std::unique_ptr<Tuning> Tuning::Parse(const std::string& text) {
             tuning->noise_read_ = values[1];
             tuning->noise_floor_ = values[2];
             tuning->noise_width_ = values[3];
+        } else if (key == "readout" && values.size() == 3 && values[0] >= 1.0 && values[1] > 0.0 &&
+                   values[2] > 0.0 && values[2] * values[1] <= 1000.0) {
+            tuning->readouts_.push_back({static_cast<int>(values[0]), values[1], values[2]});
         } else if (key == "matrix" && values.size() == 11 && zone) {
             const auto parsed = matrix(2);
             if (parsed.empty()) return failed();
@@ -178,6 +181,16 @@ double Tuning::ColorTemperature(double red_gain, double blue_gain) {
         if (ratio <= to) return previous + (temperature - previous) * Ramp(ratio, from, to);
     }
     return std::end(kPoints)[-1].second;
+}
+
+double Tuning::ReadoutMs(int height, double fps) const {
+    const Readout* best = nullptr;
+    for (const Readout& readout : readouts_) {
+        // Rates are not always exact.
+        if (readout.height != height || readout.fps * 1.01 < fps) continue;
+        if (best == nullptr || readout.fps < best->fps) best = &readout;
+    }
+    return best != nullptr ? best->ms : 0.0;
 }
 
 template <typename T>

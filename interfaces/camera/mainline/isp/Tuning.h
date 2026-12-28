@@ -49,6 +49,10 @@ class Tuning {
     static std::unique_ptr<Tuning> Parse(const std::string& text);
 
     bool has_ccm() const { return !matrices_.empty(); }
+    // Milliseconds it takes to read all rows of a mode, at up to this frame rate;
+    // 0 when the length of its frames and of their blanking tell.
+    double ReadoutMs(int height, double fps) const;
+
     // The black level at 10 bit, or `fallback` when not known.
     double BlackLevel(double gain, double fallback) const;
     // `red_gain` and `blue_gain` are those of the white balance, `gain` is the
@@ -79,6 +83,12 @@ class Tuning {
     // By colour temperature; interpolated in between.
     std::vector<Zone<Matrix>> matrices_;
     std::vector<Matrix> dark_matrix_;  // none or one
+    struct Readout {
+        int height;
+        double fps;
+        double ms;
+    };
+    std::vector<Readout> readouts_;
     std::array<std::vector<Zone<Plane>>, 3> lens_;
     double lens_dark_ = 1.0;
     std::array<double, 7> tone_ = Rendering().tone;

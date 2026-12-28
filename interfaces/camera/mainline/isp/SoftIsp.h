@@ -41,6 +41,8 @@ struct IspStats {
     // Contrast of the details in IspOptions::focus, for AF; does not depend on
     // the brightness, nor much on noise.
     double sharpness = 0.0;
+    // Mean of green for rows all over the height, without lens correction.
+    std::vector<float> rows = {};
 };
 
 // What 3A tells the ISP to apply.
@@ -67,6 +69,9 @@ struct IspOptions {
     // Total gain of the frame, i.e. how noisy it is, and that of the sensor.
     double gain = 1.0;
     double analogue_gain = 1.0;
+    // How much the sensor made of the light, in any unit; 0 when not known. Tells
+    // changes of the exposure from those of the scene.
+    double sensitivity = 0.0;
     // Time between frames, which the GPU has to keep up with; 0 for any.
     double frame_time_ms = 0.0;
     // The part of the frame to process; all of it when empty. It is widened to
@@ -116,6 +121,8 @@ class SoftIsp {
     bool Process(const CaptureFormat& format, const CapturedFrame& frame, const IspParams& params,
                  I420Image* out, const IspOptions& options = {});
 
+    // Null when there is none.
+    const Tuning* tuning() const { return tuning_.get(); }
     const IspStats& stats() const { return stats_; }
     // The part of the raw frame the last output covers.
     const Rect& region() const { return region_; }

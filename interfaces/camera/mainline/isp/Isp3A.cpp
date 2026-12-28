@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 
 #include <android-base/logging.h>
 
@@ -18,17 +19,37 @@ namespace aidl::android::hardware::camera::mainline {
 
 namespace {
 
-// Share of the way to the target taken per update.
-constexpr double kAwbSpeed = 0.15;
+constexpr double kTiny = 1e-4;
+
 // Gain ratio range of real illuminants, tungsten to shade.
 constexpr double kMinGainRatio = 0.3;
 constexpr double kMaxGainRatio = 3.0;
-// Exponent applied to the AE correction, < 1 to approach smoothly.
-constexpr double kAeDamping = 0.7;
-// Largest correction per AE update.
-constexpr double kMaxAeStep = 4.0;
-// More clipped samples than this means overexposed, whatever the mean.
+// How fast AWB approaches a change, as a time constant.
+constexpr double kAwbSeconds = 0.4;
+// It need not look at every frame of a fast stream.
+constexpr double kAwbInterval = 0.03;
+// Changes of the gains, as logarithms, for AWB to start moving and to stop.
+constexpr double kAwbStart = 0.025;
+constexpr double kAwbStop = 0.006;
+
+// How fast AE approaches the target, as a time constant; and when the user waits
+// for it.
+constexpr double kAeSeconds = 0.17;
+constexpr double kAeSpotSeconds = 0.1;
+// Time to tell the sensor everything, before it starts to read a frame.
+constexpr int64_t kWriteNs = 2'000'000;
+// Stops off the target for AE to start moving, for how long, and to stop.
+constexpr double kAeStart = 0.20;
+constexpr double kAeStartSeconds = 0.08;
+constexpr double kAeStop = 0.03;
+// Much more than that does not wait.
+constexpr double kAeAtOnce = 0.7;
+// Largest correction from one frame: what it shows beyond is a guess.
+constexpr double kMaxAeRatio = 8.0;
+// This share of clipped samples means overexposed, whatever the mean, and by
+// how much for more.
 constexpr double kMaxSaturated = 0.12;
+constexpr double kSaturatedPower = 0.35;
 // Digital gain up to which the frame rate is kept, and total gain.
 constexpr double kMaxFullRateDigitalGain = 2.0;
 constexpr double kMaxFullRateGain = 16.0;
@@ -40,16 +61,39 @@ constexpr double kMinDarkTarget = 0.65;
 // Share of the target that protecting highlights must leave, so that a window
 // or a lamp does not turn everything else black.
 constexpr double kHighlightFloor = 0.5;
+// Bands of flickering light weaker than this, relative to the brightness, do not
+// matter if the longest exposure leaves them.
+constexpr double kInvisibleBands = 0.02;
+
+// Share of the way to take in `seconds`.
+double Approach(double seconds, double constant) {
+    return 1.0 - std::exp(-seconds / constant);
+}
 
 }  // namespace
 
-void Isp3A::Start(int32_t frame_height) {
-    settle_frames_ = 0;
+void Isp3A::Start(int32_t frame_height, int64_t frame_ns, int64_t now_ns) {
     converged_ = false;
+    started_ = false;
+    moving_ = false;
+    off_target_frames_ = 0;
+    timestamp_ns_ = last_timestamp_ns_ = 0;
     exposure_range_.reset();
     gain_range_.reset();
     frame_height_ = 0;
-    if (sensor_ == nullptr) return;
+    frame_ns_ = frame_ns;
+    line_ns_ = 0.0;
+    readout_ns_ = static_cast<double>(frame_ns);
+    gain_ = 0;
+    settings_.clear();
+    flicker_.Reset();
+    shown_ = {};
+    if (sensor_ == nullptr) {
+        shown_.digital = params_.digital_gain;
+        total_ = shown_.total();
+        settings_.push_back(shown_);
+        return;
+    }
 
     exposure_range_ = sensor_->GetControlRange(V4L2_CID_EXPOSURE);
     const auto exposure = sensor_->GetControl(V4L2_CID_EXPOSURE);
@@ -57,11 +101,17 @@ void Isp3A::Start(int32_t frame_height) {
         exposure_range_.reset();
     } else {
         exposure_ = *exposure;
+        shown_.exposure = std::max(exposure_, 1);
         base_max_exposure_ = exposure_range_->maximum;
         const auto vblank = sensor_->GetControl(V4L2_CID_VBLANK);
         if (frame_height > 0 && vblank.has_value() && *vblank >= 0) {
             frame_height_ = frame_height;
             base_vblank_ = vblank_ = *vblank;
+            line_ns_ = static_cast<double>(frame_ns) / (frame_height_ + base_vblank_);
+            const double known = tuning_ != nullptr && frame_ns > 0
+                                         ? tuning_->ReadoutMs(frame_height, 1e9 / frame_ns)
+                                         : 0.0;
+            readout_ns_ = known > 0.0 ? known * 1e6 : frame_height_ * line_ns_;
         }
     }
     for (const uint32_t id : {V4L2_CID_ANALOGUE_GAIN, V4L2_CID_GAIN}) {
@@ -71,8 +121,17 @@ void Isp3A::Start(int32_t frame_height) {
             gain_id_ = id;
             gain_range_ = range;
             gain_ = *gain;
+            shown_.gain = std::max(static_cast<double>(gain_) / range->minimum, 1.0);
             break;
         }
+    }
+    total_ = shown_.total();
+    settings_.push_back(shown_);
+    params_.digital_gain = shown_.digital;
+    if (last_total_ > 0.0 && line_ns_ > 0.0) {
+        // The frames before this shows are known to be from another exposure.
+        total_ = std::clamp(last_total_ * 1e9 / line_ns_, 1.0, MaxTotal());
+        Program(now_ns);
     }
     LOG(DEBUG) << "AE: exposure "
                << (exposure_range_ ? std::to_string(exposure_) : std::string("n/a")) << ", gain "
@@ -80,6 +139,7 @@ void Isp3A::Start(int32_t frame_height) {
 }
 
 void Isp3A::Stop() {
+    if (started_ && line_ns_ > 0.0) last_total_ = total_ * line_ns_ * 1e-9;
     SetFrameScale(1.0);
 }
 
@@ -92,21 +152,21 @@ void Isp3A::SetAeCompensation(double ev) {
     const double compensation = std::exp2(ev);
     if (compensation == compensation_) return;
     // How far to go is known, so do not wait for the statistics.
-    const double ratio = compensation / compensation_;
+    total_ = std::clamp(total_ * compensation / compensation_, 0.0, MaxTotal());
     compensation_ = compensation;
     converged_ = false;
-    Expose(ratio);
 }
 
 void Isp3A::SetSpotMetering(bool spot, bool changed) {
     spot_ = spot;
-    if (changed) converged_ = false;
+    if (!changed) return;
+    converged_ = false;
+    // The user waits for it.
+    moving_ = true;
 }
 
 void Isp3A::SetMaxFrameScale(double scale) {
     max_frame_scale_ = std::max(scale, 1.0);
-    // Shorten frames now, a fixed frame rate can not wait for more light.
-    if (frame_scale() > max_frame_scale_ * 1.001) Expose(1.0);
 }
 
 double Isp3A::frame_scale() const {
@@ -116,93 +176,74 @@ double Isp3A::frame_scale() const {
 
 void Isp3A::SetFrameScale(double scale) {
     if (frame_height_ <= 0) return;
-    const auto range = sensor_->GetControlRange(V4L2_CID_VBLANK);
-    if (!range.has_value()) return;
     const int32_t lines = static_cast<int32_t>(
             std::lround((frame_height_ + base_vblank_) * std::max(scale, 1.0)));
+    if (lines - frame_height_ == vblank_) return;
+    const auto range = sensor_->GetControlRange(V4L2_CID_VBLANK);
+    if (!range.has_value()) return;
     const int32_t vblank = std::clamp(lines - frame_height_, base_vblank_,
                                       std::max(range->maximum, base_vblank_));
     if (vblank != vblank_ && sensor_->SetControl(V4L2_CID_VBLANK, vblank)) vblank_ = vblank;
 }
 
-void Isp3A::Update(const IspStats& stats) {
-    if (!stats.valid) return;
-
-    constexpr double kTiny = 1e-4;
-    const bool filtered =
-            stats.awb_red > kTiny && stats.awb_blue > kTiny && stats.awb_green > kTiny;
-    const double mean_red = filtered ? stats.awb_red : stats.red;
-    const double mean_green = filtered ? stats.awb_green : stats.green;
-    const double mean_blue = filtered ? stats.awb_blue : stats.blue;
-    if (!awb_lock_ && stats.saturated <= 0.2 && mean_red > kTiny && mean_blue > kTiny &&
-        mean_green > kTiny) {
-        double red = std::clamp(mean_green / mean_red, kMinWhiteBalanceGain, kMaxWhiteBalanceGain);
-        double blue =
-                std::clamp(mean_green / mean_blue, kMinWhiteBalanceGain, kMaxWhiteBalanceGain);
-        // Keep the estimate on the illuminant locus, preserving the product.
-        if (red / blue > kMaxGainRatio) {
-            red = std::sqrt(kMaxGainRatio * red * blue);
-            blue = red / kMaxGainRatio;
-        } else if (red / blue < kMinGainRatio) {
-            red = std::sqrt(kMinGainRatio * red * blue);
-            blue = red / kMinGainRatio;
-        }
-        const bool settled = awb_started_ && std::abs(red / params_.red_gain - 1.0) < 0.015 &&
-                             std::abs(blue / params_.blue_gain - 1.0) < 0.015;
-        if (!settled) {
-            // The first estimate is taken as it is.
-            const double speed = awb_started_ ? kAwbSpeed : 1.0;
-            params_.red_gain += (red - params_.red_gain) * speed;
-            params_.blue_gain += (blue - params_.blue_gain) * speed;
-        }
-        awb_started_ = true;
-    }
-
-    if (ae_lock_) return;
-    if (settle_frames_ > 0) {
-        --settle_frames_;
-        return;
-    }
-    // Luminance (BT.601 weights) after white balance and digital gain,
-    // metered towards the center of the frame.
-    const double luminance = (0.299 * stats.red * params_.red_gain + 0.587 * stats.green +
-                              0.114 * stats.blue * params_.blue_gain) *
-                             params_.digital_gain * stats.metering_weight;
-    const double dark =
-            std::clamp(std::pow(gain_factor() / kDarkGain, -kDarkPower), kMinDarkTarget, 1.0);
-    double ratio =
-            std::min(target_luminance_ * dark * compensation_, 1.0) / std::max(luminance, kTiny);
-    // Hold back for highlights, unless the user chose what to expose for.
-    double cap = ratio;
-    if (stats.highlight > 0.0) {
-        cap = std::min(cap, std::max(0.98 * compensation_ /
-                                             (stats.highlight * params_.digital_gain),
-                                     0.7));
-    }
-    if (stats.saturated > kMaxSaturated) cap = std::min(cap, 0.7);
-    const double floor =
-            spot_ ? 1.0 : std::clamp(kHighlightFloor * compensation_, kHighlightFloor, 1.0);
-    ratio = std::max(cap, ratio * floor);
-    if (ratio < kTolerance && ratio > 1.0 / kTolerance) {
-        converged_ = true;
-        return;
-    }
-    ratio = std::clamp(std::pow(ratio, kAeDamping), 1.0 / kMaxAeStep, kMaxAeStep);
-    const double digital_gain = params_.digital_gain;
-    Expose(ratio);
-    // Out of range: this is as good as it gets.
-    converged_ = settle_frames_ == 0 && params_.digital_gain == digital_gain;
+double Isp3A::MaxGain() const {
+    return gain_range_ ? static_cast<double>(gain_range_->maximum) / gain_range_->minimum : 1.0;
 }
 
-void Isp3A::Expose(double ratio) {
-    // Everything relative to the minimum gain (1x).
-    const double exposure = exposure_range_ ? std::max(exposure_, 1) : 1.0;
-    const double gain = gain_range_ ? static_cast<double>(gain_) / gain_range_->minimum : 1.0;
-    double target = exposure * gain * params_.digital_gain * ratio;
+double Isp3A::MaxTotal() const {
+    double lines = 1.0;
+    if (exposure_range_) {
+        lines = std::max(base_max_exposure_, 1);
+        if (frame_height_ > 0) lines += (frame_height_ + base_vblank_) * (max_frame_scale_ - 1.0);
+    }
+    return lines * MaxGain() * kMaxDigitalGain;
+}
 
-    const double max_gain =
-            gain_range_ ? static_cast<double>(gain_range_->maximum) / gain_range_->minimum : 1.0;
-    int32_t new_exposure = exposure_;
+void Isp3A::BeginFrame(int64_t timestamp_ns, int64_t now_ns) {
+    last_timestamp_ns_ = timestamp_ns_;
+    timestamp_ns_ = timestamp_ns > 0 ? timestamp_ns : now_ns;
+    const double told = settings_.empty() ? 0.0 : settings_.back().total();
+    // Frames that are too long do not wait for more light.
+    if (std::abs(total_ - told) > 1e-6 * told || frame_scale() > max_frame_scale_ * 1.001) {
+        Program(now_ns);
+    }
+    if (settings_.empty()) return;
+    if (sensor_ == nullptr || (!exposure_range_ && !gain_range_)) {
+        shown_ = settings_.back();
+        settings_.assign(1, shown_);
+    } else {
+        // What it is told applies to the frame after the next one that it starts to
+        // read.
+        const auto wait =
+                static_cast<int64_t>(static_cast<double>(frame_ns_) * frame_scale() + readout_ns_) +
+                (frame_ns_ > 0 ? kWriteNs : 0);
+        while (settings_.size() > 1 && settings_[1].time_ns + wait <= timestamp_ns_) {
+            settings_.pop_front();
+        }
+        shown_ = settings_.front();
+    }
+    params_.digital_gain = shown_.digital;
+}
+
+double Isp3A::ChooseExposure(double total, double minimum, double maximum) const {
+    const double wanted = std::clamp(total, minimum, maximum);
+    if (line_ns_ <= 0.0) return wanted;
+    const double period = 1e9 / flicker_.frequency() / line_ns_;
+    // Less than one period is for light that is too bright to come from lamps.
+    if (wanted < period || maximum < period) return wanted;
+    if (wanted >= maximum) {
+        const double turns = std::numbers::pi * maximum / period;
+        if (std::abs(std::sin(turns)) / turns < kInvisibleBands) return maximum;
+    }
+    return std::clamp(std::floor(wanted / period) * period, minimum, maximum);
+}
+
+void Isp3A::Program(int64_t now_ns) {
+    // Everything relative to the minimum gain (1x).
+    Setting setting;
+    setting.time_ns = now_ns;
+    double target = total_;
+    const double max_gain = MaxGain();
     if (exposure_range_) {
         // Longer frames only once a lot of gain, or all there is, does not
         // suffice, as they cost frame rate.
@@ -216,66 +257,169 @@ void Isp3A::Expose(double ratio) {
         }
         if (scale > old_scale) SetFrameScale(scale);
         // The range follows the frame length, which may have changed.
-        if (auto range = sensor_->GetControlRange(V4L2_CID_EXPOSURE)) exposure_range_ = range;
+        if (scale != old_scale) {
+            if (auto range = sensor_->GetControlRange(V4L2_CID_EXPOSURE)) exposure_range_ = range;
+        }
         const int32_t minimum = std::max(exposure_range_->minimum, 1);
         int32_t maximum = std::max(exposure_range_->maximum, minimum);
         if (frame_height_ > 0) {
             const auto lines = static_cast<int32_t>((frame_height_ + base_vblank_) * (scale - 1.0));
             maximum = std::clamp(base_max_exposure_ + lines, minimum, maximum);
         }
-        new_exposure = static_cast<int32_t>(
-                std::clamp(target, static_cast<double>(minimum), static_cast<double>(maximum)));
-        target /= new_exposure;
-        if (new_exposure != exposure_ && sensor_->SetControl(V4L2_CID_EXPOSURE, new_exposure)) {
-            exposure_ = new_exposure;
-            settle_frames_ = kSettleFrames;
+        const auto exposure = static_cast<int32_t>(ChooseExposure(target, minimum, maximum));
+        if (exposure != exposure_ && sensor_->SetControl(V4L2_CID_EXPOSURE, exposure)) {
+            exposure_ = exposure;
         }
         // The exposure has to fit before the frame gets shorter.
         if (scale < old_scale) SetFrameScale(scale);
+        setting.exposure = std::max(exposure_, 1);
+        target /= setting.exposure;
     }
-    int32_t new_gain = gain_;
     if (gain_range_) {
         const double factor = std::clamp(target, 1.0, max_gain);
         const int32_t step = std::max(gain_range_->step, 1);
-        new_gain = gain_range_->minimum +
-                   static_cast<int32_t>(std::lround((factor - 1.0) * gain_range_->minimum / step)) *
-                           step;
-        new_gain = std::clamp(new_gain, gain_range_->minimum, gain_range_->maximum);
-        target /= static_cast<double>(new_gain) / gain_range_->minimum;
+        // Digital gain makes up for the rest.
+        const int32_t steps =
+                static_cast<int32_t>((factor - 1.0) * gain_range_->minimum / step + 1e-6);
+        const int32_t gain = std::min(gain_range_->minimum + steps * step, gain_range_->maximum);
+        if (gain != gain_ && sensor_->SetControl(gain_id_, gain)) gain_ = gain;
+        setting.gain = std::max(static_cast<double>(gain_) / gain_range_->minimum, 1.0);
+        target /= setting.gain;
     }
     // Without sensor controls digital gain may also go below 1.
     const double min_digital = exposure_range_ || gain_range_ ? 1.0 : 1.0 / kMaxDigitalGain;
-    params_.digital_gain = std::clamp(target, min_digital, kMaxDigitalGain);
-
-    if (gain_range_ && new_gain != gain_ && sensor_->SetControl(gain_id_, new_gain)) {
-        gain_ = new_gain;
-        settle_frames_ = kSettleFrames;
-    }
+    setting.digital = std::clamp(target, min_digital, kMaxDigitalGain);
+    total_ = setting.total();
+    settings_.push_back(setting);
 }
 
-}  // namespace aidl::android::hardware::camera::mainline
+void Isp3A::Update(const IspStats& stats) {
+    if (!stats.valid) return;
+    if (settings_.empty()) {
+        settings_.push_back(shown_);
+        total_ = shown_.total();
+    }
+    double seconds = last_timestamp_ns_ > 0
+                             ? static_cast<double>(timestamp_ns_ - last_timestamp_ns_) * 1e-9
+                             : static_cast<double>(frame_ns_) * 1e-9;
+    if (seconds <= 0.0) seconds = 1.0 / 30.0;
+    seconds = std::min(seconds, 0.2);
 
-namespace aidl::android::hardware::camera::mainline {
+    if (line_ns_ > 0.0) {
+        const double before = flicker_.frequency();
+        flicker_.Update(stats.rows, timestamp_ns_, readout_ns_);
+        // Choose the exposure again.
+        if (flicker_.frequency() != before) total_ *= 1.0 + 1e-5;
+    }
+    awb_seconds_ += seconds;
+    if (!awb_lock_ && (!awb_started_ || awb_seconds_ >= kAwbInterval)) {
+        UpdateWhiteBalance(stats, awb_seconds_);
+        awb_seconds_ = 0.0;
+    }
+    if (!ae_lock_) UpdateExposure(stats, seconds);
+}
+
+void Isp3A::UpdateExposure(const IspStats& stats, double seconds) {
+    // Luminance (BT.601 weights) after white balance and digital gain,
+    // metered towards the center of the frame.
+    const double luminance = (0.299 * stats.red * params_.red_gain + 0.587 * stats.green +
+                              0.114 * stats.blue * params_.blue_gain) *
+                             params_.digital_gain * stats.metering_weight;
+    const double dark =
+            std::clamp(std::pow(gain_factor() / kDarkGain, -kDarkPower), kMinDarkTarget, 1.0);
+    double ratio =
+            std::min(target_luminance_ * dark * compensation_, 1.0) / std::max(luminance, kTiny);
+    // Hold back for highlights, unless the user chose what to expose for. All of
+    // it changes steadily with the exposure, or AE would go back and forth.
+    double cap = kMaxAeRatio;
+    if (stats.highlight > 0.0) {
+        cap = std::min(cap, 0.98 * compensation_ / (stats.highlight * params_.digital_gain));
+    }
+    if (stats.saturated > 0.0) {
+        cap = std::min(cap, std::pow(kMaxSaturated / stats.saturated, kSaturatedPower));
+    }
+    const double floor =
+            spot_ ? 1.0 : std::clamp(kHighlightFloor * compensation_, kHighlightFloor, 1.0);
+    ratio = std::clamp(std::max(std::min(ratio, cap), ratio * floor), 1.0 / kMaxAeRatio,
+                       kMaxAeRatio);
+
+    double minimum = 1.0;
+    if (exposure_range_) {
+        minimum = std::max(exposure_range_->minimum, 1);
+    } else if (!gain_range_) {
+        minimum = 1.0 / kMaxDigitalGain;
+    }
+    const double goal = std::clamp(shown_.total() * ratio, minimum, std::max(MaxTotal(), minimum));
+    const double off = std::log2(goal / total_);
+    if (!started_) {
+        // There is nothing to see yet that could change too fast.
+        total_ = goal;
+        const double shown_off = std::log2(goal / shown_.total());
+        started_ = converged_ = std::abs(shown_off) < kAeStart;
+        // The rest of the way as usual.
+        moving_ = true;
+        return;
+    }
+    if (std::abs(off) < kAeStop) {
+        moving_ = false;
+        off_target_frames_ = 0;
+    } else if (!moving_) {
+        off_target_frames_ = std::abs(off) > kAeStart ? off_target_frames_ + 1 : 0;
+        moving_ = off_target_frames_ * seconds > kAeStartSeconds || std::abs(off) > kAeAtOnce;
+    }
+    if (moving_) total_ *= std::exp2(off * Approach(seconds, spot_ ? kAeSpotSeconds : kAeSeconds));
+    converged_ = std::abs(off) < kAeStart;
+}
+
+void Isp3A::UpdateWhiteBalance(const IspStats& stats, double seconds) {
+    const bool filtered =
+            stats.awb_red > kTiny && stats.awb_blue > kTiny && stats.awb_green > kTiny;
+    const double mean_red = filtered ? stats.awb_red : stats.red;
+    const double mean_green = filtered ? stats.awb_green : stats.green;
+    const double mean_blue = filtered ? stats.awb_blue : stats.blue;
+    if (stats.saturated > 0.2 || mean_red <= kTiny || mean_blue <= kTiny || mean_green <= kTiny) {
+        return;
+    }
+    double red = std::clamp(mean_green / mean_red, kMinWhiteBalanceGain, kMaxWhiteBalanceGain);
+    double blue = std::clamp(mean_green / mean_blue, kMinWhiteBalanceGain, kMaxWhiteBalanceGain);
+    // Keep the estimate on the illuminant locus, preserving the product.
+    if (red / blue > kMaxGainRatio) {
+        red = std::sqrt(kMaxGainRatio * red * blue);
+        blue = red / kMaxGainRatio;
+    } else if (red / blue < kMinGainRatio) {
+        red = std::sqrt(kMinGainRatio * red * blue);
+        blue = red / kMinGainRatio;
+    }
+    const double red_off = std::log(red / params_.red_gain);
+    const double blue_off = std::log(blue / params_.blue_gain);
+    const double off = std::max(std::abs(red_off), std::abs(blue_off));
+    if (off > kAwbStart) awb_moving_ = true;
+    if (off < kAwbStop) awb_moving_ = false;
+    // The first estimate is taken as it is.
+    const double speed = awb_started_ ? Approach(seconds, kAwbSeconds) : 1.0;
+    if (awb_moving_) {
+        params_.red_gain *= std::exp(red_off * speed);
+        params_.blue_gain *= std::exp(blue_off * speed);
+    }
+    awb_started_ = started_ || ae_lock_ || line_ns_ <= 0.0;
+}
 
 double Isp3A::exposure_fraction() const {
     if (!exposure_range_.has_value() || exposure_range_->maximum <= 0) return 0.5;
-    const auto range = sensor_->GetControlRange(V4L2_CID_EXPOSURE);
-    const int32_t maximum = std::max(range.value_or(*exposure_range_).maximum, 1);
-    return std::clamp(static_cast<double>(exposure_) / maximum, 0.0001, 1.0);
-}
-
-double Isp3A::analogue_gain() const {
-    if (!gain_range_.has_value() || gain_range_->minimum <= 0) return 1.0;
-    return std::max(static_cast<double>(gain_) / gain_range_->minimum, 1.0);
+    if (frame_height_ > 0) {
+        return std::clamp(shown_.exposure / (frame_height_ + vblank_), 0.0001, 1.0);
+    }
+    return std::clamp(shown_.exposure / std::max(exposure_range_->maximum, 1), 0.0001, 1.0);
 }
 
 double Isp3A::gain_factor() const {
-    return std::max(analogue_gain() * params_.digital_gain, 1.0);
+    return std::max(shown_.gain * shown_.digital, 1.0);
 }
 
 double Isp3A::readout_fraction() const {
     if (frame_height_ <= 0) return 1.0;
-    return static_cast<double>(frame_height_) / (frame_height_ + vblank_);
+    if (frame_ns_ <= 0) return static_cast<double>(frame_height_) / (frame_height_ + vblank_);
+    return std::min(readout_ns_ / (static_cast<double>(frame_ns_) * frame_scale()), 1.0);
 }
 
 }  // namespace aidl::android::hardware::camera::mainline

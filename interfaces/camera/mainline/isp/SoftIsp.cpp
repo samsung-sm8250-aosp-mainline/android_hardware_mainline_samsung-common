@@ -469,6 +469,7 @@ bool SoftIsp::SubmitToGpu(const Source& source, const CapturedFrame::Plane& plan
             .white = source.white,
             .gains = {params.red_gain * params.digital_gain, params.digital_gain,
                       params.blue_gain * params.digital_gain},
+            .sensitivity = options.sensitivity,
             // Sharpening noise makes it worse.
             .detail = std::clamp(1.0 - std::log2(std::max(options.gain, 1.0)) / 5.0, 0.0, 1.0),
             .saturation = has_ccm_ ? 1.0 : kSaturation,
@@ -508,6 +509,7 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
     const int block_rows = ChunkCount(source.height, step);
     const int chunks = ChunkCount(block_rows, kChunkBlocks);
     std::vector<Sums> partial(chunks);
+    stats_.rows.assign(block_rows, 0.0f);
 
     pool_->Run(chunks, [&](int chunk) {
         Sums sums;
@@ -517,6 +519,7 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
             const uint8_t* top = source.data + static_cast<size_t>(y) * source.stride;
             const uint8_t* bottom = top + source.stride;
             const double cy = std::abs(y + 1 - view.y - view.height / 2.0) / (view.height / 2.0);
+            double green = 0.0;
             for (int x = 0; x < source.width; x += step) {
                 const int values[4] = {SampleAt(bayer, top, x), SampleAt(bayer, top, x + 1),
                                        SampleAt(bayer, bottom, x), SampleAt(bayer, bottom, x + 1)};
@@ -529,6 +532,10 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
                     const double linear = value / range;
                     block += linear / 4.0;
                     awb = awb && linear >= kAwbMin && linear <= kAwbMax;
+                    if (bayer.pattern[i] == BayerColor::kGreenRed ||
+                        bayer.pattern[i] == BayerColor::kGreenBlue) {
+                        green += value;
+                    }
                 }
                 ++sums.blocks;
                 sums.luminance += block;
@@ -559,6 +566,8 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
                                               kHistogramBins - 1)];
                 }
             }
+            stats_.rows[block_row] =
+                    static_cast<float>(green / range / (2.0 * ChunkCount(source.width, step)));
         }
         partial[chunk] = sums;
     });

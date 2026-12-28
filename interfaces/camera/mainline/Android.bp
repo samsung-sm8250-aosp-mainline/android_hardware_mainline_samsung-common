@@ -73,6 +73,7 @@ cc_library_static {
         "flash/Flash.cpp",
         "flash/FlashLed.cpp",
         "isp/BayerFormat.cpp",
+        "isp/FlickerDetector.cpp",
         "isp/GpuClock.cpp",
         "isp/GpuIsp.cpp",
         "isp/Isp3A.cpp",
