@@ -1,0 +1,156 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+// How the camera or the scene moved since the previous frame: one vector, in
+// blocks, for every tile. First in the small images, then between blocks.
+//
+// Each group is a tile, and compares a patch of 8x8 samples around its middle.
+// Each invocation reads one of these samples for all shifts, or adds up the
+// differences of one shift.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "common.glsl"
+layout(set = 2, binding = 2) uniform sampler2D mosaic;
+layout(set = 2, binding = 5) uniform sampler2D history;
+layout(set = 2, binding = 9) uniform sampler2D small_new;
+layout(set = 2, binding = 12) uniform sampler2D small_history;
+layout(set = 2, binding = 13, rgba16f) uniform writeonly image2D motion;
+
+const int kSide = 8, kCount = kSide * kSide;
+const int kReach = 3;                     // of the first search, in steps of 2
+const int kAround = kSide + 2 * kReach;   // samples of the previous frame, each way
+const int kShifts = 2 * kReach + 1;
+
+shared float now[kCount];
+shared float before[kAround * kAround];
+shared vec2 costs[kShifts * kShifts];  // and the brightness of the old patch
+shared float differences[10][kCount];
+shared ivec2 found;
+shared vec2 found_cost;
+
+float bright(vec4 v) { return dot(v, vec4(0.25)); }
+
+// Of the previous frame, around the same place as sample `at` of the patch.
+float old_small(ivec2 at) {
+    return bright(texelFetch(small_history, clamp(at, p.old_work.xy / kSmall,
+                                                  p.old_work.zw / kSmall - 1), 0) * p.regain);
+}
+
+float old_block(vec2 at) {
+    const vec2 last = vec2(p.old_work.zw) - 1.0, first = vec2(p.old_work.xy) + 1.0;
+    return bright(textureLod(history, clamp(at, first, last) / vec2(textureSize(history, 0)), 0.0) *
+                  p.regain);
+}
+
+// Adds up differences[shift].
+float total(int shift) {
+    float sum = 0.0;
+    for (int i = 0; i < kCount; ++i) sum += differences[shift][i];
+    return sum;
+}
+
+void main() {
+    const int self = int(gl_LocalInvocationIndex);
+    const ivec2 tile = p.work.xy / (kSmall * kTile) + ivec2(gl_WorkGroupID.xy);
+    if (any(greaterThanEqual(tile * kSmall * kTile, p.work.zw))) return;
+    const ivec2 small_last = p.work.zw / kSmall - 1, small_first = p.work.xy / kSmall;
+    const ivec2 center = clamp(tile * kTile + kTile / 2, small_first, small_last);
+    const ivec2 offset = ivec2(self % kSide, self / kSide) - kSide / 2;
+
+    // Every second pixel, shifted by multiples of 2: the same samples again.
+    const float mine =
+            texelFetch(small_new, clamp(center + offset * 2, small_first, small_last), 0).x;
+    now[self] = mine;
+    for (int i = self; i < kAround * kAround; i += kCount) {
+        const ivec2 at = ivec2(i % kAround, i / kAround) - kSide / 2 - kReach;
+        before[i] = old_small(center + at * 2);
+    }
+    memoryBarrierShared();
+    barrier();
+    if (self < kShifts * kShifts) {
+        const ivec2 shift = ivec2(self % kShifts, self / kShifts);
+        vec2 sum = vec2(0.0);
+        for (int i = 0; i < kCount; ++i) {
+            const ivec2 at = ivec2(i % kSide, i / kSide) + shift;
+            const float old = before[at.y * kAround + at.x];
+            const float d = now[i] - old;
+            sum += vec2(d * d, old);
+        }
+        costs[self] = sum;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (self == 0) {
+        const int none = kShifts * kShifts / 2;
+        int best = none;
+        for (int i = 0; i < kShifts * kShifts; ++i) {
+            if (costs[i].x < costs[best].x) best = i;
+        }
+        // Without a clear reason to move, noise decides.
+        if (costs[best].x > 0.8 * costs[none].x) best = none;
+        found = (ivec2(best % kShifts, best / kShifts) - kReach) * 2;
+        found_cost = costs[best];
+    }
+    memoryBarrierShared();
+    barrier();
+    // The pixels next to it.
+    for (int i = 0; i < 9; ++i) {
+        const float d = mine - old_small(center + offset * 2 + found + ivec2(i % 3, i / 3) - 1);
+        differences[i][self] = d * d;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (self < 9) costs[self].x = total(self);
+    memoryBarrierShared();
+    barrier();
+    if (self == 0) {
+        int best = 4;
+        for (int i = 0; i < 9; ++i) {
+            if (costs[i].x < costs[best].x) best = i;
+        }
+        // To blocks, by a parabola through the neighbours.
+        const vec2 low = vec2(costs[3].x, costs[1].x), high = vec2(costs[5].x, costs[7].x);
+        const vec2 bend = low - 2.0 * costs[4].x + high;
+        ivec2 shift = (found + ivec2(best % 3, best / 3) - 1) * kSmall;
+        if (best == 4) {
+            shift += ivec2(round(clamp(0.5 * (low - high) / max(bend, 1e-9), -0.5, 0.5) *
+                                 float(kSmall)));
+        }
+        found = shift;
+    }
+    memoryBarrierShared();
+    barrier();
+    const vec2 position = vec2(center * kSmall + offset * 3 + 1);
+    const float block = bright(textureLod(
+            mosaic, clamp(position, vec2(p.work.xy) + 1.0, vec2(p.work.zw) - 1.0) /
+                            vec2(textureSize(mosaic, 0)), 0.0));
+    for (int i = 0; i < 10; ++i) {
+        const vec2 shift = i == 9 ? vec2(0.0) : vec2(found + ivec2(i % 3, i / 3) - 1);
+        const float d = block - old_block(position + shift);
+        differences[i][self] = d * d;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (self < 10) costs[self].x = total(self);
+    memoryBarrierShared();
+    barrier();
+    if (self != 0) return;
+
+    float sum = 0.0;
+    for (int i = 0; i < kCount; ++i) sum += now[i];
+    const float ratio = clamp(sum / max(found_cost.y, 1e-3), 0.5, 2.0);
+    int best = 4;
+    for (int i = 0; i < 9; ++i) {
+        if (costs[i].x < costs[best].x) best = i;
+    }
+    vec2 shift = vec2(found + ivec2(best % 3, best / 3) - 1);
+    if (costs[best].x > 0.9 * costs[9].x) {
+        shift = vec2(0.0);
+    } else if (best == 4) {
+        const vec2 low = vec2(costs[3].x, costs[1].x), high = vec2(costs[5].x, costs[7].x);
+        const vec2 bend = max(low - 2.0 * costs[4].x + high, 1e-9);
+        shift += clamp(0.5 * (low - high) / bend, -0.5, 0.5);
+    }
+    imageStore(motion, tile, vec4(shift, log2(ratio), 0.0));
+}

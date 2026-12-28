@@ -78,14 +78,15 @@ void CopyRaw(const CaptureFormat& format, const CapturedFrame& frame, Size size,
 CaptureStream::CaptureStream(std::unique_ptr<VideoDevice> device,
                              std::unique_ptr<PipelineController> pipeline,
                              std::optional<int> black_level, std::optional<double> ae_target,
-                             std::optional<std::array<double, 9>> ccm)
+                             std::optional<std::array<double, 9>> ccm,
+                             std::unique_ptr<const Tuning> tuning)
     : device_(std::move(device)),
       pipeline_(std::move(pipeline)),
       sensor_(pipeline_ != nullptr ? pipeline_->sensor()
                                    : static_cast<ControlDevice*>(device_.get())),
       controls_(sensor_),
       focus_control_(pipeline_ != nullptr ? pipeline_->lens() : nullptr),
-      isp_(black_level, ccm),
+      isp_(black_level, ccm, std::move(tuning)),
       isp_3a_(sensor_, ae_target.value_or(Isp3A::kTargetLuminance)) {}
 
 CaptureStream::~CaptureStream() {
@@ -153,13 +154,14 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
     }
 
     still_capture_ = settings.still_capture;
-    focus_control_.SetFrameDurationNs(FrameDurationNs());
+    const auto duration = static_cast<double>(FrameDurationNs());
+    focus_control_.SetTiming(static_cast<int64_t>(duration * isp_3a_.exposure_fraction()),
+                             static_cast<int64_t>(duration * isp_3a_.readout_fraction()));
     focus_control_.Prepare(settings);
-    const bool freeze_3a = focus_control_.Freeze3A();
-    ae_locked_ = settings.ae_lock || freeze_3a;
+    ae_locked_ = settings.ae_lock;
     controls_.SetConstantFrameRate(settings.fps_range[0] == settings.fps_range[1]);
     controls_.SetAeLock(ae_locked_);
-    controls_.SetAwbLock(settings.awb_lock || freeze_3a);
+    controls_.SetAwbLock(settings.awb_lock);
     if (raw_) {
         const auto& spot = settings.ae_region;
         const auto width = static_cast<float>(frame_size_.width);
@@ -171,7 +173,7 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
         isp_3a_.SetSpotMetering(view_.metering.width > 0 && view_.metering.height > 0,
                                 spot != metering_region_);
         metering_region_ = spot;
-        isp_3a_.SetLocks(ae_locked_, settings.awb_lock || freeze_3a);
+        isp_3a_.SetLocks(ae_locked_, settings.awb_lock);
         // Down to the lowest frame rate that was asked for.
         const double longest = settings.fps_range[0] > 0 ? 1e9 / settings.fps_range[0] : 0.0;
         const auto shortest = static_cast<double>(interval_.ToNanoseconds());
@@ -184,7 +186,7 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
 
 void CaptureStream::SetView(const Rect& region, double scale) {
     view_.region = region;
-    // No less than half: AF looks at the details of the image, too.
+    // No less than half, which is what one pixel per Bayer block gives.
     view_.half = scale <= 0.5;
     view_.scale = std::max(scale, 0.5);
 }
@@ -211,18 +213,34 @@ bool CaptureStream::Convert(const CapturedFrame& frame, I420Image* image) {
     if (gpu_.valid()) isp_.UseGpu(gpu_.get());
     IspOptions options = view_;
     options.gain = isp_3a_.gain_factor();
+    options.analogue_gain = isp_3a_.analogue_gain();
+    if (focus_control_.has_lens() && !still_capture_) {
+        const auto width = static_cast<float>(frame_size_.width);
+        const auto height = static_cast<float>(frame_size_.height);
+        const Rect& region = view_.region;
+        if (region.width > 0 && region.height > 0) {
+            focus_control_.SetView({region.x / width, region.y / height,
+                                    (region.x + region.width) / width,
+                                    (region.y + region.height) / height});
+        } else {
+            focus_control_.SetView({0.0f, 0.0f, 1.0f, 1.0f});
+        }
+        const std::array<float, 4> window = focus_control_.window();
+        options.focus = {static_cast<int32_t>(window[0] * width),
+                         static_cast<int32_t>(window[1] * height),
+                         static_cast<int32_t>((window[2] - window[0]) * width),
+                         static_cast<int32_t>((window[3] - window[1]) * height)};
+    }
     options.still_gain = still_capture_ ? options.gain : 0.0;
+    if (!still_capture_) {
+        options.frame_time_ms = static_cast<double>(interval_.ToNanoseconds()) / 1e6;
+    }
     if (!isp_.Process(*format_, frame, isp_3a_.params(), image, options)) return false;
 
-    // Pixels of the image per pixel of the frame, but for rounding.
-    const auto scale = [](Size size, const Rect& region) {
-        return static_cast<double>(size.width) / std::max(region.width, 1);
-    };
-    const bool rescaled = std::abs(scale(image->size(), isp_.region()) -
-                                   scale(image_size_, image_region_)) > 0.01;
     // Stills are processed differently, and do not take part in AF.
-    if (!still_capture_ && (rescaled || !(isp_.region() == image_region_))) {
-        focus_control_.Rebase(rescaled);
+    if (!still_capture_ && !(isp_.region() == image_region_)) {
+        // The sharpness is that of the raw frame, whatever the size of the image.
+        focus_control_.Rebase();
     }
     image_size_ = image->size();
     image_region_ = isp_.region();
@@ -270,19 +288,8 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, 
                 focus_control_.Update(focus_control_.MeasureSharpnessInRegion(*image),
                                       frame->timestamp_ns);
             } else if (!still_capture_) {
-                const auto width = static_cast<float>(frame_size_.width);
-                const auto height = static_cast<float>(frame_size_.height);
-                const std::array<float, 4> view = {
-                        image_region_.x / width, image_region_.y / height,
-                        (image_region_.x + image_region_.width) / width,
-                        (image_region_.y + image_region_.height) / height};
-                // Takes a while for large images.
-                const double sharpness =
-                        focus_control_.has_lens()
-                                ? focus_control_.MeasureSharpnessInRegion(*image, view)
-                                : 0.0;
-                focus_control_.Update(sharpness,
-                                      frame->timestamp_ns, ae_locked_ || isp_3a_.converged());
+                focus_control_.Update(isp_.stats().sharpness, frame->timestamp_ns,
+                                      ae_locked_ || isp_3a_.converged());
             }
         }
         int64_t timestamp = Now(CLOCK_BOOTTIME);

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -18,21 +19,23 @@
 namespace aidl::android::hardware::camera::mainline {
 
 // Contrast-based autofocus controller driving a VCM lens sub-device via
-// V4L2_CID_FOCUS_ABSOLUTE. Performs a coarse-to-fine scan across the lens
-// range and watches for scene sharpness changes in continuous AF modes.
+// V4L2_CID_FOCUS_ABSOLUTE. Moves the lens through its range without stopping, a
+// step with every frame, then in smaller steps back past where the image was
+// sharpest, and goes there. In continuous AF modes, watches for changes in
+// sharpness.
 class FocusControl {
   public:
-    // Frames skipped after moving the lens so the VCM settles and any
-    // queued frame exposed at the previous focus position drains.
-    static constexpr int kSettleFrames = 3;
-    static constexpr int kCoarseSteps = 10;
-    static constexpr int kFineSteps = 4;
-    static constexpr int kFineSamples = 2;
-    static constexpr int kRescanCooldownFrames = 45;
-    static constexpr int kBlurConfirmFrames = 6;
-    // Longest wait for AE before a scan.
-    static constexpr int kMaxExposureFrames = 12;
-    // The same before continuous AF looks for changes in the scene.
+    // Steps through the whole range.
+    static constexpr int kSweepSteps = 8;
+    // Those of the second look, around the peak.
+    static constexpr int kFineSteps = 3;
+    // Frames after which to go on without one that shows the wanted position.
+    static constexpr int kMaxWaitFrames = 5;
+    static constexpr int kRescanCooldownFrames = 25;
+    static constexpr int kBlurConfirmFrames = 5;
+    // Before continuous AF starts a scan, or looks for changes in the scene, AE
+    // has to settle. For so many frames.
+    static constexpr int kMaxExposureFrames = 15;
     static constexpr int kMaxIdleExposureFrames = 30;
 
     explicit FocusControl(ControlDevice* lens) : lens_(lens) {}
@@ -41,18 +44,25 @@ class FocusControl {
     void Start();
     // Applies AF mode / trigger from a request before capturing.
     void Prepare(const RequestSettings& settings);
-    // Feeds the normalized center sharpness of the captured frame.
-    // `frame_timestamp_ns` is its CLOCK_MONOTONIC time, 0 if unknown; frames
-    // exposed before the lens settled are not scored. `exposure_settled` is
-    // false while AE is still adapting, which changes the sharpness as well.
+    // Feeds the normalized sharpness of the captured frame, which must not
+    // depend on its brightness. `frame_timestamp_ns` is the CLOCK_MONOTONIC time
+    // of the end of its readout, 0 if it shows the current position of the lens.
+    // `exposure_settled` is false while AE is still adapting.
     void Update(double sharpness, int64_t frame_timestamp_ns = 0, bool exposure_settled = true);
     // The following frames are not comparable with those so far: they show
-    // another field of view or, with `rescaled`, have another resolution.
-    void Rebase(bool rescaled);
-    void SetFrameDurationNs(int64_t ns) { frame_duration_ns_ = ns; }
-    // Hold AE/AWB still once a scan compares frames, so that gain changes do
-    // not move the sharpness curve.
-    bool Freeze3A() const { return state_ != State::kIdle && scoring_; }
+    // another field of view.
+    void Rebase();
+    // How long each row of the next frames is exposed, and reading all takes.
+    void SetTiming(int64_t exposure_ns, int64_t readout_ns) {
+        exposure_ns_ = exposure_ns;
+        readout_ns_ = readout_ns;
+    }
+    // The part of the field of view that is visible, as fractions: left, top,
+    // right, bottom.
+    void SetView(const std::array<float, 4>& view) { view_ = view; }
+    // Where to measure the sharpness, also as fractions of the field of view: the
+    // AF region, or the center of what is visible.
+    std::array<float, 4> window() const;
 
     uint8_t af_state() const { return af_state_; }
     uint8_t lens_state() const { return lens_state_; }
@@ -61,27 +71,29 @@ class FocusControl {
 
     // Normalized gradient energy in the central 50% of the Y plane.
     static double MeasureSharpness(const I420Image& image);
-    // The same in the AF region, if any. `view` is the part of the whole field
-    // of view that the image shows, as fractions like the region.
-    double MeasureSharpnessInRegion(
-            const I420Image& image,
-            const std::array<float, 4>& view = {0.0f, 0.0f, 1.0f, 1.0f}) const;
+    // The same in window(), for an image of the whole field of view.
+    double MeasureSharpnessInRegion(const I420Image& image) const;
 
   private:
-    enum class State { kIdle, kCoarse, kFine, kSettling };
+    // kWait: about to start, once the exposure settled.
+    // kConfirm: moved to the peak, and waiting for a frame to show it.
+    enum class State { kIdle, kWait, kSweep, kFine, kConfirm };
 
     bool ContinuousMode() const;
     static double MeasureSharpnessWindow(const I420Image& image, float x0, float y0, float x1,
                                          float y1);
     int32_t Quantize(int32_t value) const;
-    std::vector<int32_t> BuildSweep(int32_t lo, int32_t hi, int steps) const;
     void BeginScan(bool active);
-    void BeginFineScan();
-    void FinishScan();
+    void BeginFirstSweep();
+    void BeginSweep(State state, int32_t from, int32_t to, int steps);
+    void GoToPeak();
     void LockResult();
     void MoveTo(int32_t pos);
-    // Whether the coarse scan is clearly past the sharpest position.
-    bool PastPeak(double sharpness) const;
+    // Where the lens was, on average, while the AF region of a frame was
+    // exposed; nothing if it moved a lot meanwhile.
+    std::optional<double> PositionDuring(int64_t frame_timestamp_ns) const;
+    // Whether the sweep is clearly past the sharpest position.
+    bool PastPeak() const;
     uint8_t PassiveState() const;
 
     ControlDevice* const lens_;
@@ -91,6 +103,7 @@ class FocusControl {
     State state_ = State::kIdle;
     uint8_t mode_ = 0;
     std::array<float, 4> af_region_ = {0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> view_ = {0.0f, 0.0f, 1.0f, 1.0f};
     // The region the last scan was for.
     std::array<float, 4> scan_region_ = {0.0f, 0.0f, 0.0f, 0.0f};
     uint8_t af_state_ = 0;
@@ -100,23 +113,24 @@ class FocusControl {
     bool trigger_locked_ = false;
     bool focused_ = false;
 
-    int settle_frames_ = 0;
-    int samples_ = 0;
-    double sample_sum_ = 0.0;
-    int64_t move_time_ns_ = 0;
-    int64_t settle_ns_ = 0;
-    int64_t frame_duration_ns_ = 0;
-    bool scoring_ = false;
-    int exposure_frames_ = 0;
-    double last_score_ = 0.0;
-    double coarse_min_score_ = 0.0;
-    std::vector<std::pair<int32_t, double>> fine_scores_;
+    // Moves of the lens, the last ones: when, and to where.
+    std::deque<std::pair<int64_t, int32_t>> moves_;
+    int64_t exposure_ns_ = 0;
+    int64_t readout_ns_ = 0;
+
+    // Positions still to visit, and what was seen so far.
     std::vector<int32_t> scan_positions_;
     size_t scan_index_ = 0;
-    int32_t best_pos_ = 0;
-    double best_score_ = 0.0;
+    int32_t scan_step_ = 0;
+    std::vector<std::pair<double, double>> samples_;
     double min_score_ = 0.0;
+    double best_score_ = 0.0;
+    int wait_frames_ = 0;
+    bool refined_ = false;
+    // During the last scan.
+    bool exposure_changed_ = false;
 
+    int exposure_frames_ = 0;
     double locked_sharpness_ = 0.0;
     int cooldown_frames_ = 0;
     int blur_frames_ = 0;

@@ -14,6 +14,7 @@
 #include "convert/Image.h"
 #include "isp/BayerFormat.h"
 #include "isp/GpuIsp.h"
+#include "isp/Tuning.h"
 #include "utils/WorkerPool.h"
 #include "v4l2/VideoDevice.h"
 
@@ -37,6 +38,9 @@ struct IspStats {
     double metering_weight = 1.0;
     // 97th percentile block luminance, for AE highlight protection.
     double highlight = 0.0;
+    // Contrast of the details in IspOptions::focus, for AF; does not depend on
+    // the brightness, nor much on noise.
+    double sharpness = 0.0;
 };
 
 // What 3A tells the ISP to apply.
@@ -50,26 +54,32 @@ struct IspParams {
 
 // How to process a frame. Rectangles are in pixels of the raw frame.
 struct IspOptions {
-    // Above 0 for still captures: enables edge-aware interpolation and spatial
-    // filtering for this total gain.
+    // Above 0 for still captures. The CPU then uses edge-aware interpolation and
+    // spatial filtering for this total gain.
     double still_gain = 0.0;
     // Bin each 2x2 Bayer block to one pixel instead of interpolating: a
     // quarter of the pixels, for outputs that are scaled down anyway.
     bool half = false;
     // Size of the output relative to `region`. Only the GPU can scale; the CPU
-    // delivers all pixels, or a quarter with `half`.
+    // delivers all pixels, or a quarter with `half`. For a little less than 1 the
+    // edges are left out instead, see SoftIsp::region().
     double scale = 1.0;
-    // Total gain of the frame, i.e. how noisy it is.
+    // Total gain of the frame, i.e. how noisy it is, and that of the sensor.
     double gain = 1.0;
+    double analogue_gain = 1.0;
+    // Time between frames, which the GPU has to keep up with; 0 for any.
+    double frame_time_ms = 0.0;
     // The part of the frame to process; all of it when empty. It is widened to
     // whole Bayer blocks, see SoftIsp::region(). Always whole in the statistics
     // of colour, while AE meters what is visible.
     Rect region = {};
     // Spot for AE to meter; center-weighted over `region` when empty.
     Rect metering = {};
+    // Where to measure IspStats::sharpness; empty for not at all.
+    Rect focus = {};
 };
 
-// A minimal ISP on the CPU for sensors that only deliver raw Bayer data:
+// A minimal ISP for sensors that only deliver raw Bayer data. On the CPU:
 //   1. black level, white balance and digital gain: one lookup table per
 //      Bayer colour, from the raw sample to sRGB gamma 8 bit, or to linear
 //      16 bit when a colour correction matrix is set;
@@ -77,7 +87,8 @@ struct IspOptions {
 //      and gamma, when set;
 //   3. RGB to I420 (BT.601), with a little extra saturation when there is
 //      no colour correction matrix.
-// The frame is processed in strips that fit the caches, on several cores.
+// The frame is processed in strips that fit the caches, on several cores. The
+// GPU does more, see GpuIsp: it corrects the lens and removes noise.
 class SoftIsp {
   public:
     // Saturation applied to the chroma planes.
@@ -85,12 +96,14 @@ class SoftIsp {
 
     // `black_level` in the sensor's bit depth; nullopt: 16 at 8 bit (64 at
     // 10 bit), common to most sensors. `ccm` is a row-major 3x3 colour
-    // correction matrix for white-balanced linear RGB.
+    // correction matrix for white-balanced linear RGB. Both take precedence
+    // over `tuning`, which may be null.
     explicit SoftIsp(std::optional<int> black_level = std::nullopt,
-                     std::optional<std::array<double, 9>> ccm = std::nullopt)
-        : black_level_(black_level), ccm_(ccm) {}
+                     std::optional<std::array<double, 9>> ccm = std::nullopt,
+                     std::unique_ptr<const Tuning> tuning = nullptr)
+        : black_level_(black_level), ccm_(ccm), tuning_(std::move(tuning)) {}
 
-    // Makes the images on `gpu` when possible, except for stills.
+    // Makes the images on `gpu` when possible.
     void UseGpu(std::unique_ptr<GpuIsp> gpu) { gpu_ = std::move(gpu); }
     bool uses_gpu() const { return gpu_ != nullptr && !gpu_failed_; }
     // To be called before the buffers of the frames seen so far are freed.
@@ -108,10 +121,20 @@ class SoftIsp {
     const Rect& region() const { return region_; }
 
   private:
-    void BuildLuts(const BayerFormat& bayer, const IspParams& params, bool still);
+    void BuildLuts(const BayerFormat& bayer, double black, const IspParams& params, bool still);
+    // Fills `rendering_`, and `gamma_` for the CPU.
+    void Develop(const IspParams& params, const IspOptions& options, int frame_width);
 
     const std::optional<int> black_level_;
     const std::optional<std::array<double, 9>> ccm_;
+    const std::unique_ptr<const Tuning> tuning_;
+    // For the current frame.
+    Rendering rendering_;
+    // Whether `rendering_.ccm` has to be applied.
+    bool has_ccm_ = false;
+    // The tone curve for 12 bit linear input.
+    std::vector<uint8_t> gamma_;
+    std::array<double, 7> gamma_tone_ = {};
     IspStats stats_;
 
     // Lookup tables by BayerColor, and what they were built for. With a
@@ -120,6 +143,8 @@ class SoftIsp {
     std::array<std::vector<uint16_t>, 4> linear_luts_;
     std::optional<IspParams> lut_params_;
     int lut_bits_ = 0;
+    double lut_black_ = 0.0;
+    bool lut_linear_ = false;
     bool lut_still_ = false;
 
     // Where the raw samples of a frame are.
@@ -129,13 +154,14 @@ class SoftIsp {
         uint32_t stride;
         int width;
         int height;
-        int black;
+        double black;
         int white;
     };
 
     void GatherStats(const Source& source, const IspOptions& options);
+    double MeasureSharpness(const Source& source, const Rect& region);
     bool SubmitToGpu(const Source& source, const CapturedFrame::Plane& plane,
-                     const IspParams& params, const IspOptions& options, bool half);
+                     const IspParams& params, const IspOptions& options, bool half, double scale);
     template <typename T>
     void ProcessFull(const Source& source, const std::array<std::vector<T>, 4>& luts,
                      const std::array<int32_t, 9>* ccm, bool still, I420Image* out);

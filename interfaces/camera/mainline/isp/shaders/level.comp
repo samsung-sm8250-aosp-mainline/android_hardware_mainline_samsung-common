@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+// How much brighter the frame is than the previous one, as the sensor's gain
+// and exposure change: what most tiles agree on. Goes into an extra row.
+layout(local_size_x = 1) in;
+#include "common.glsl"
+layout(set = 2, binding = 13, rgba16f) uniform writeonly image2D motion_out;
+layout(set = 2, binding = 14) uniform sampler2D motion;
+
+void main() {
+    const ivec2 first = p.work.xy / (kSmall * kTile);
+    const ivec2 end = (p.work.zw + kSmall * kTile - 1) / (kSmall * kTile);
+    float level = 0.0;
+    for (int pass = 0; pass < 3; ++pass) {
+        const float range = pass == 0 ? 2.0 : pass == 1 ? 0.4 : 0.15;
+        vec2 sum = vec2(0.0);
+        for (int y = first.y; y < end.y; ++y) {
+            // Every other tile is enough.
+            for (int x = first.x + (y & 1); x < end.x; x += 2) {
+                const float value = texelFetch(motion, ivec2(x, y), 0).z;
+                if (abs(value - level) < range) sum += vec2(value, 1.0);
+            }
+        }
+        if (sum.y > 0.0) level = sum.x / sum.y;
+    }
+    // Small differences are more likely moving things than the exposure.
+    imageStore(motion_out, ivec2(0, textureSize(motion, 0).y - 1),
+               vec4(abs(level) < 0.02 ? 1.0 : exp2(level)));
+}

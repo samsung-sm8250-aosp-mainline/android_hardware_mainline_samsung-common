@@ -3,64 +3,19 @@
 // SPDX-FileCopyrightText: The LineageOS Project
 // SPDX-License-Identifier: Apache-2.0
 
-// Bayer mosaic to gamma encoded RGB: demosaicing (Malvar-He-Cutler) or one
-// pixel per Bayer block, and the colour correction matrix. Each invocation
-// makes 4x2 pixels, or one.
+// Bayer mosaic to an image of RGB, by demosaicing or with one pixel per Bayer
+// block. The result is the square root of linear light, for which 10 bits are
+// enough. Each invocation makes 4x2 pixels, or one.
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "common.glsl"
-layout(binding = 2) uniform mediump sampler2D mosaic;
-layout(binding = 3, rgb10_a2) uniform writeonly mediump image2D developed;
-
-mediump vec3 finish(mediump vec3 c) {
-    const mediump vec3 v = clamp(vec3(dot(c, vec3(p.ccm[0], p.ccm[1], p.ccm[2])),
-                                      dot(c, vec3(p.ccm[3], p.ccm[4], p.ccm[5])),
-                                      dot(c, vec3(p.ccm[6], p.ccm[7], p.ccm[8]))), 0.0, 1.0);
-    return mix(1.055 * pow(v, vec3(1.0 / 2.4)) - 0.055, 12.92 * v,
-               lessThanEqual(v, vec3(0.0031308)));
-}
-
-mediump float t[48];  // the 8x6 samples around these pixels, each read once
-
-// Repeats the blocks at the edges of the frame, which keeps the colour.
-void load(ivec2 block) {
-    const ivec2 last = p.frame / 2 - 1;
-    for (int j = 0; j < 3; ++j) {
-        for (int i = 0; i < 4; ++i) {
-            const mediump vec4 v =
-                    texelFetch(mosaic, clamp(block + ivec2(i, j) - 1, ivec2(0), last), 0);
-            const int b = j * 16 + i * 2;
-            t[b] = v.x;
-            t[b + 1] = v.y;
-            t[b + 8] = v.z;
-            t[b + 9] = v.w;
-        }
-    }
-}
-
-#define S(dx, dy) t[(y + 2 + (dy)) * 8 + x + 2 + (dx)]
-
-mediump vec3 pixel(int x, int y) {
-    const mediump float detail = p.detail;
-    const mediump float c = S(0, 0);
-    const mediump float ns = S(0, -1) + S(0, 1), we = S(-1, 0) + S(1, 0);
-    const mediump float ns2 = S(0, -2) + S(0, 2), we2 = S(-2, 0) + S(2, 0);
-    const mediump float d = S(-1, -1) + S(1, -1) + S(-1, 1) + S(1, 1);
-    const ivec2 block = (ivec2(x, y) + p.red) & 1;  // 0, 0 is red
-    if (block.x == block.y) {
-        const mediump float g = (ns + we) * 0.25 + detail * (4.0 * c - ns2 - we2) * 0.125;
-        const mediump float o = d * 0.25 + detail * (6.0 * c - 1.5 * (ns2 + we2)) * 0.125;
-        return block.x == 0 ? vec3(c, g, o) : vec3(o, g, c);
-    }
-    const mediump float h = we * 0.5 + detail * (5.0 * c - d - we2 + 0.5 * ns2) * 0.125;
-    const mediump float v = ns * 0.5 + detail * (5.0 * c - d - ns2 + 0.5 * we2) * 0.125;
-    return block.y == 0 ? vec3(h, c, v) : vec3(v, c, h);
-}
+#include "demosaic.glsl"
+layout(set = 2, binding = 18, rgb10_a2) uniform writeonly mediump image2D developed;
 
 void main() {
     if (p.half_size != 0) {
         const ivec2 to = ivec2(gl_GlobalInvocationID.xy);
         if (to.x >= p.size.x || to.y >= p.size.y) return;
-        const mediump vec4 v = texelFetch(mosaic, p.origin / 2 + to, 0);
+        const mediump vec4 v = block_at(p.origin / 2 + to);
         const int red = p.red.x + 2 * p.red.y;
         const mediump float green = (v[red ^ 1] + v[red ^ 2]) * 0.5;
         imageStore(developed, to, vec4(finish(vec3(v[red], green, v[red ^ 3])), 1.0));

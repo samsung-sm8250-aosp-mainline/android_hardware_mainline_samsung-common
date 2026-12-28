@@ -68,6 +68,14 @@ TEST_F(DevicePropertiesTest, Ccm) {
     }
 }
 
+TEST_F(DevicePropertiesTest, Tuning) {
+    auto& value = values_["vendor.camera.device.sensor.tuning"];
+    value = "/vendor/etc/camera/sensor.conf";
+    EXPECT_EQ(Load({"sensor"}).tuning, value);
+    value = "sensor.conf";
+    EXPECT_FALSE(Load({"sensor"}).tuning.has_value());
+}
+
 TEST_F(DevicePropertiesTest, AnySelectorMatches) {
     values_["vendor.camera.device.usb:046d:082d.internal"] = "true";
     values_["vendor.camera.device.video0.enabled"] = "0";

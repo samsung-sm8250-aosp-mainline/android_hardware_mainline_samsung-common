@@ -90,6 +90,9 @@ struct Properties {
         std::optional<int> black_level;
         // Row-major 3x3 colour correction matrix for the software ISP.
         std::optional<std::array<double, 9>> ccm;
+        // File with the calibration of the sensor and its lens for the software
+        // ISP, see Tuning.
+        std::optional<std::string> tuning;
         // Mean linear luminance for software AE, normalized to [0, 1].
         std::optional<double> ae_target;
         std::optional<int> order;

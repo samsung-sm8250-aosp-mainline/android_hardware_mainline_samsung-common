@@ -1,0 +1,107 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Smooths what noise is left with similar blocks around: brightness nearby,
+// colour further away, where it is blotchy. Also sharpens, and replaces samples
+// that stand out alone: defects, and those that sensors use to focus.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "common.glsl"
+// kLight looks at half as many of them.
+layout(constant_id = 0) const int kMode = 0;
+const int kLight = 1;
+const int kLooks = kMode == kLight ? 4 : 8;
+layout(set = 2, binding = 1, rgba16f) uniform writeonly mediump image2D result;
+layout(set = 2, binding = 4) uniform mediump sampler2D denoised;
+layout(set = 2, binding = 17) uniform mediump sampler2D count;
+layout(set = 2, binding = 11) uniform mediump sampler2D small_denoised;
+layout(set = 2, binding = 16) uniform mediump sampler2D lens;
+
+const vec2 kNear[8] = vec2[](vec2(1, 0), vec2(0, 1), vec2(-1, 0), vec2(0, -1),
+                             vec2(2, 1), vec2(-1, 2), vec2(-2, -1), vec2(1, -2));
+const vec2 kFar[8] = vec2[](vec2(1.3, 0.4), vec2(-0.4, 1.3), vec2(-1.3, -0.4), vec2(0.4, -1.3),
+                            vec2(2.2, 2.0), vec2(-2.0, 2.2), vec2(-2.2, -2.0), vec2(2.0, -2.2));
+
+void main() {
+    const ivec2 block = p.work.xy + ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(block, p.work.zw))) return;
+    const ivec2 last = p.work.zw - 1;
+    mediump vec4 center = texelFetch(denoised, block, 0);
+    const vec2 here = vec2(block) + 0.5;
+    const float frames = max(round(texelFetch(count, block, 0).x * 255.0), 1.0);
+    const vec4 bend = textureLod(lens, lens_uv(here), 0.0);
+    const vec4 noise = (bend * (p.shot * max(center, 0.0) + p.read * bend) + 1e-7) / frames;
+
+    mediump vec4 others[8];
+    for (int i = 0; i < kLooks; ++i) {
+        others[i] = texelFetch(denoised, clamp(block + ivec2(kNear[i]), p.work.xy, last), 0);
+    }
+    // Details show in all colours, defects in one.
+    const mediump vec4 lowest = min(min(others[0], others[1]), min(others[2], others[3]));
+    const mediump vec4 highest = max(max(others[0], others[1]), max(others[2], others[3]));
+    const vec4 excess = max(max(center - highest, lowest - center), 0.0);
+    const vec4 rest = dot(excess, vec4(1.0)) - excess;
+    const vec4 defect = smoothstep(vec4(2.0), vec4(4.0), excess / sqrt(noise)) *
+                        clamp(1.5 - 3.0 * rest / max(excess, 1e-6), 0.0, 1.0);
+    center = mix(center, (others[0] + others[1] + others[2] + others[3]) * 0.25, defect);
+
+    // Weights by how likely the difference is noise.
+    const vec4 scale = 1.0 / (2.0 * noise);
+    mediump vec4 sum = center;
+    mediump vec4 plain = center;
+    float weights = 1.0;
+    for (int i = 0; i < kLooks; ++i) {
+        const mediump vec4 other = others[i];
+        const vec4 d = other - center;
+        const float weight = exp(-0.5 * max(dot(d * d * scale, vec4(0.25)) - 1.0, 0.0));
+        sum += weight * other;
+        weights += weight;
+        plain += other;
+    }
+    const mediump vec4 smooth_ = sum / weights;
+    plain /= float(kLooks + 1);
+
+    // Brightness and the difference of the greens, or red and blue, apart from
+    // the colour, which the eye sees less detail in.
+    const float value = dot(center, vec4(0.25));
+    const float sigma = sqrt(dot(noise, vec4(0.0625)));
+    float level = mix(value, dot(smooth_, vec4(0.25)), p.smoothing);
+    vec4 colour = smooth_ - dot(smooth_, vec4(0.25));
+
+    const float noisy = sigma / max(value, 0.005);
+    if (noisy > 0.004) {
+        const vec2 texel = 1.0 / vec2(textureSize(small_denoised, 0));
+        const vec2 at = here / float(kSmall);
+        const vec2 begin = vec2(p.work.xy) / float(kSmall) + 0.5;
+        const vec2 end = vec2(p.work.zw) / float(kSmall) - 0.5;
+        vec4 wide = colour;
+        float total = 1.0;
+        const float level_scale = 1.0 / (4.0 * sigma * sigma + 0.0064 * value * value + 1e-7);
+        const vec4 colour_scale = 1.0 / (6.0 * noise + 0.0025 * value * value + 1e-7);
+        for (int i = 0; i < kLooks; ++i) {
+            const vec2 far = clamp(at + kFar[kMode == kLight ? 2 * i : i], begin, end);
+            const mediump vec4 other = textureLod(small_denoised, far * texel, 0.0);
+            const float light = dot(other, vec4(0.25));
+            const vec4 tint = other - light;
+            const vec4 d = tint - colour;
+            const float weight = 2.0 * exp(-(light - value) * (light - value) * level_scale -
+                                           0.25 * dot(d * d, colour_scale));
+            wide += weight * tint;
+            total += weight;
+        }
+        colour = mix(colour, wide / total, clamp((noisy - 0.004) * 80.0, 0.0, 1.0));
+    }
+    // Rows or columns of one green a little brighter than those of the other
+    // would become a pattern.
+    const int red = p.red.x + 2 * p.red.y;
+    const mediump vec4 local = textureLod(
+            small_denoised, here / float(kSmall) / vec2(textureSize(small_denoised, 0)), 0.0);
+    const float uneven = 0.5 * clamp(local[red ^ 1] - local[red ^ 2], -0.05 * value, 0.05 * value);
+    colour[red ^ 1] -= uneven;
+    colour[red ^ 2] += uneven;
+    // Sharpen what stands out of the noise.
+    const float edge = value - dot(plain, vec4(0.25));
+    level += p.sharpen * edge * smoothstep(1.0, 4.0, abs(edge) / sigma);
+    imageStore(result, block, clamp(vec4(level) + colour, 0.0, 1.0));
+}

@@ -13,13 +13,14 @@
 #include "convert/Image.h"
 #include "device/StreamPlanner.h"
 #include "isp/BayerFormat.h"
+#include "isp/Tuning.h"
 
 namespace aidl::android::hardware::camera::mainline {
 
 // The part of SoftIsp that turns a raw frame into an image, on the GPU with
-// Vulkan compute shaders (see shaders/). It reads the capture buffer in place
-// and scales to any size. Loads the Vulkan driver at runtime: without one, or
-// without the features it needs, there is no GpuIsp.
+// Vulkan compute shaders (see shaders/). It reads the capture buffer in place,
+// averages it with the previous frames against noise and scales to any size. Loads the Vulkan
+// driver at runtime: without one, or without the features it needs, there is no GpuIsp.
 class GpuIsp {
   public:
     struct Job {
@@ -35,15 +36,18 @@ class GpuIsp {
         bool half = false;
         // Size of the output, which shows `region`.
         Size output;
-        int black = 0;
+        double black = 0;
         int white = 0;
         // Red, green and blue, including digital gain.
         std::array<double, 3> gains = {1.0, 1.0, 1.0};
         // 0: plain interpolation, for noisy frames; 1: sharpest.
         double detail = 1.0;
         double saturation = 1.0;
-        // Row-major colour correction matrix, may be null.
-        const std::array<double, 9>* ccm = nullptr;
+        // How long the whole frame may take; 0 for as long as it needs. When that
+        // is exceeded for some time, less noise is removed.
+        double budget_ms = 0.0;
+        // What the sensor and the lens need. Only used by Submit().
+        const Rendering* rendering = nullptr;
     };
 
     // Null when there is no suitable GPU.
@@ -58,8 +62,8 @@ class GpuIsp {
     // Waits for the job and lends its result to `out`. The memory is reused
     // once no image refers to it.
     virtual bool Finish(I420Image* out) = 0;
-    // Lets go of the capture buffers seen so far. To be called before they
-    // are freed.
+    // Lets go of the capture buffers seen so far, and forgets the previous
+    // frames. To be called before the buffers are freed.
     virtual void ReleaseBuffers() = 0;
 };
 

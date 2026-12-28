@@ -27,23 +27,13 @@ constexpr int kHistogramBins = 64;
 // Blocks outside this linear range do not vote for white balance.
 constexpr double kAwbMin = 0.01;
 constexpr double kAwbMax = 0.90;
-
-double SrgbGamma(double linear) {
-    return linear <= 0.0031308 ? 12.92 * linear : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
-}
-
-const std::vector<uint8_t>& GammaTable() {
-    // The gamma curve, sampled finely enough for 12 bit input.
-    static const std::vector<uint8_t> table = [] {
-        std::vector<uint8_t> result(4096);
-        for (size_t i = 0; i < result.size(); ++i) {
-            result[i] = static_cast<uint8_t>(
-                    std::lround(255.0 * SrgbGamma(static_cast<double>(i) / (result.size() - 1))));
-        }
-        return result;
-    }();
-    return table;
-}
+// Of the time between two frames, for the GPU. The rest is for the copies.
+constexpr double kGpuShare = 0.8;
+// Down to this scale the edges are cut off instead, on the GPU: that is faster,
+// and sharper.
+constexpr double kMinCutScale = 0.94;
+// Rows of blocks to measure the sharpness in.
+constexpr int kMaxSharpnessRows = 400;
 
 int Reflect(int i, int n) {
     return i < 0 ? -i : i >= n ? 2 * n - 2 - i : i;
@@ -123,8 +113,8 @@ void WritePixel(int red, int green, int blue, const std::array<int32_t, 9>* ccm,
 // With `matrix` the samples are linear 16 bit, and gamma is applied after it.
 template <bool still, bool matrix, bool green_first, bool red_row, typename T>
 void DemosaicRow(const T* __restrict up, const T* __restrict mid, const T* __restrict down,
-                 int width, const std::array<int32_t, 9>* ccm, uint8_t* __restrict out) {
-    const uint8_t* gamma = GammaTable().data();
+                 int width, const std::array<int32_t, 9>* ccm, const uint8_t* gamma,
+                 uint8_t* __restrict out) {
     const auto* applied = matrix ? ccm : nullptr;
     for (int x = 0; x < width; x += 2) {
         {
@@ -147,7 +137,7 @@ void DemosaicRow(const T* __restrict up, const T* __restrict mid, const T* __res
 
 template <bool still, bool matrix, typename T>
 void DemosaicRow(const T* up, const T* mid, const T* down, int width, const BayerFormat& format,
-                 int y, const std::array<int32_t, 9>* ccm, uint8_t* out) {
+                 int y, const std::array<int32_t, 9>* ccm, const uint8_t* gamma, uint8_t* out) {
     const BayerColor first = format.ColorAt(0, y);
     const BayerColor second = format.ColorAt(1, y);
     const bool green_first =
@@ -155,14 +145,14 @@ void DemosaicRow(const T* up, const T* mid, const T* down, int width, const Baye
     const bool red_row = first == BayerColor::kRed || second == BayerColor::kRed;
     if (green_first) {
         if (red_row) {
-            DemosaicRow<still, matrix, true, true>(up, mid, down, width, ccm, out);
+            DemosaicRow<still, matrix, true, true>(up, mid, down, width, ccm, gamma, out);
         } else {
-            DemosaicRow<still, matrix, true, false>(up, mid, down, width, ccm, out);
+            DemosaicRow<still, matrix, true, false>(up, mid, down, width, ccm, gamma, out);
         }
     } else if (red_row) {
-        DemosaicRow<still, matrix, false, true>(up, mid, down, width, ccm, out);
+        DemosaicRow<still, matrix, false, true>(up, mid, down, width, ccm, gamma, out);
     } else {
-        DemosaicRow<still, matrix, false, false>(up, mid, down, width, ccm, out);
+        DemosaicRow<still, matrix, false, false>(up, mid, down, width, ccm, gamma, out);
     }
 }
 
@@ -199,19 +189,39 @@ void StoreRows(const uint8_t* argb, int width, int first_row, int rows, I420Imag
 
 }  // namespace
 
-void SoftIsp::BuildLuts(const BayerFormat& bayer, const IspParams& params, bool still) {
-    if (lut_params_ == params && lut_bits_ == bayer.bits && lut_still_ == still) return;
-    lut_still_ = still;
+void SoftIsp::Develop(const IspParams& params, const IspOptions& options, int frame_width) {
+    static const Tuning kNeutral;
+    const Tuning& tuning = tuning_ != nullptr ? *tuning_ : kNeutral;
+    rendering_ = tuning.Render(params.red_gain, params.blue_gain, options.analogue_gain,
+                               options.gain, frame_width);
+    if (ccm_.has_value()) rendering_.ccm = *ccm_;
+    has_ccm_ = ccm_.has_value() || tuning.has_ccm();
+}
+
+void SoftIsp::BuildLuts(const BayerFormat& bayer, double black, const IspParams& params,
+                        bool still) {
+    if (gamma_.empty() || gamma_tone_ != rendering_.tone) {
+        // Sampled finely enough for 12 bit input.
+        gamma_.resize(4096);
+        for (size_t i = 0; i < gamma_.size(); ++i) {
+            const double out =
+                    ToneCurve(rendering_.tone, static_cast<double>(i) / (gamma_.size() - 1));
+            gamma_[i] = static_cast<uint8_t>(std::lround(255.0 * std::clamp(out, 0.0, 1.0)));
+        }
+        gamma_tone_ = rendering_.tone;
+        lut_params_.reset();
+    }
+    if (lut_params_ == params && lut_bits_ == bayer.bits && lut_black_ == black &&
+        lut_linear_ == has_ccm_ && lut_still_ == still) {
+        return;
+    }
     const int size = 1 << bayer.bits;
     const int white = size - 1;
-    const int black = std::clamp(black_level_.value_or(16 << (bayer.bits - 8)), 0, white - 1);
-    const auto& gamma = GammaTable();
-
     const double gains[4] = {params.red_gain * params.digital_gain, params.digital_gain,
                              params.digital_gain, params.blue_gain * params.digital_gain};
     for (int color = 0; color < 4; ++color) {
         const double scale = gains[color] / (white - black);
-        if (ccm_.has_value()) {
+        if (has_ccm_) {
             auto& lut = linear_luts_[color];
             lut.resize(size);
             for (int value = 0; value < size; ++value) {
@@ -223,12 +233,15 @@ void SoftIsp::BuildLuts(const BayerFormat& bayer, const IspParams& params, bool 
             lut.resize(size);
             for (int value = 0; value < size; ++value) {
                 const double linear = MapHighlight((value - black) * scale, still);
-                lut[value] = gamma[static_cast<size_t>(linear * (gamma.size() - 1) + 0.5)];
+                lut[value] = gamma_[static_cast<size_t>(linear * (gamma_.size() - 1) + 0.5)];
             }
         }
     }
     lut_params_ = params;
     lut_bits_ = bayer.bits;
+    lut_black_ = black;
+    lut_linear_ = has_ccm_;
+    lut_still_ = still;
 }
 
 bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
@@ -268,6 +281,15 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
                 std::clamp((options.region.y + options.region.height + 3) & ~3, top + 2, h);
         region_ = {left, top, right - left, bottom - top};
     }
+    double scale = options.scale;
+    if (!half && uses_gpu() && scale < 1.0 && scale >= kMinCutScale) {
+        const Rect all = region_;
+        region_.width = static_cast<int32_t>(std::lround(all.width * scale / 2.0)) * 2;
+        region_.height = static_cast<int32_t>(std::lround(all.height * scale / 2.0)) * 2;
+        region_.x = all.x + (((all.width - region_.width) / 2) & ~3);
+        region_.y = all.y + (((all.height - region_.height) / 2) & ~3);
+        scale = 1.0;
+    }
     if (half) {
         region_.width = std::max(region_.width & ~3, 4);
         region_.height = std::max(region_.height & ~3, 4);
@@ -277,21 +299,32 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
 
     if (pool_ == nullptr) pool_ = std::make_unique<WorkerPool>();
     const int white = (1 << bayer->bits) - 1;
+    const double unit = std::exp2(bayer->bits - 10);
+    double black = 64.0 * unit;
+    if (black_level_.has_value()) {
+        black = *black_level_;
+    } else if (tuning_ != nullptr) {
+        black = tuning_->BlackLevel(options.analogue_gain, 64.0) * unit;
+    }
+    black = std::clamp(black, 0.0, white - 1.0);
     const Source source = {
             .bayer = *bayer,
             .data = frame.planes[0].data,
             .stride = stride,
             .width = w,
             .height = h,
-            .black = std::clamp(black_level_.value_or(16 << (bayer->bits - 8)), 0, white - 1),
+            .black = black,
             .white = white,
     };
     // Its memory may be needed for the new image.
     out->Release();
     // The statistics are gathered meanwhile.
-    const bool submitted =
-            !still && SubmitToGpu(source, frame.planes[0], params, options, half);
+    Develop(params, options, w);
+    const bool submitted = SubmitToGpu(source, frame.planes[0], params, options, half, scale);
     GatherStats(source, options);
+    if (options.focus.width > 0 && options.focus.height > 0) {
+        stats_.sharpness = MeasureSharpness(source, options.focus);
+    }
     if (submitted) {
         if (gpu_->Finish(out)) {
             out->full_range = false;
@@ -301,14 +334,14 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
         gpu_failed_ = true;
     }
 
-    BuildLuts(*bayer, params, still);
-    const int scale = half ? 2 : 1;
-    out->Resize(region_.width / scale, region_.height / scale);
+    BuildLuts(*bayer, black, params, still);
+    const int binning = half ? 2 : 1;
+    out->Resize(region_.width / binning, region_.height / binning);
     out->full_range = false;
-    if (ccm_.has_value()) {
+    if (has_ccm_) {
         std::array<int32_t, 9> fixed;
         for (size_t i = 0; i < fixed.size(); ++i) {
-            fixed[i] = static_cast<int32_t>(std::lround((*ccm_)[i] * 1024.0));
+            fixed[i] = static_cast<int32_t>(std::lround(rendering_.ccm[i] * 1024.0));
         }
         if (half) {
             ProcessHalf(source, linear_luts_, &fixed, out);
@@ -332,16 +365,95 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
                             noise + 4, false);
             }
         }
-        if (!ccm_.has_value()) Saturate(out, 0, out->height() / 2);
+        if (!has_ccm_) Saturate(out, 0, out->height() / 2);
     }
     return true;
 }
 
+double SoftIsp::MeasureSharpness(const Source& source, const Rect& region) {
+    // The slopes of the two greens of a block show the same details, but their
+    // noise has nothing in common: on average, their product is free of it.
+    const BayerFormat& bayer = source.bayer;
+    int greens[2] = {};
+    int found = 0;
+    for (int i = 0; i < 4 && found < 2; ++i) {
+        if (bayer.pattern[i] == BayerColor::kGreenRed ||
+            bayer.pattern[i] == BayerColor::kGreenBlue) {
+            greens[found++] = i;
+        }
+    }
+    // Neighbouring blocks of large frames differ little even when in focus.
+    const int reach = source.width > kMaxFineStatsWidth ? 2 : 1;
+    // Multiples of 4 start a group of any packing.
+    const int left = std::clamp(region.x, 0, source.width) & ~3;
+    const int right = std::clamp(region.x + region.width, 0, source.width) & ~3;
+    const int top = std::clamp(region.y, 0, source.height) & ~1;
+    const int bottom = std::clamp(region.y + region.height, 0, source.height) & ~1;
+    const int blocks = (right - left) / 2;
+    const int step = std::max((bottom - top) / kMaxSharpnessRows, 1) * 2;
+    const int rows = (bottom - top - 2 * reach) / step;
+    if (found < 2 || blocks <= 2 * reach || rows <= 0) return 0.0;
+
+    struct Sums {
+        double level = 0.0;
+        double product = 0.0;
+        double square = 0.0;
+    };
+    constexpr int kChunkRows = 8;
+    std::vector<Sums> partial(ChunkCount(rows, kChunkRows));
+    pool_->Run(static_cast<int>(partial.size()), [&](int chunk) {
+        thread_local std::vector<uint16_t> unpacked;
+        const size_t width = static_cast<size_t>(blocks) * 2;
+        unpacked.resize(4 * width);
+        // Both greens, here and below.
+        const uint16_t* green[4];
+        for (int i = 0; i < 4; ++i) green[i] = unpacked.data() + width * i + greens[i % 2] % 2;
+        Sums sums;
+        const int end = std::min((chunk + 1) * kChunkRows, rows);
+        for (int row = chunk * kChunkRows; row < end; ++row) {
+            for (int i = 0; i < 4; ++i) {
+                const int y = top + row * step + greens[i % 2] / 2 + (i / 2) * 2 * reach;
+                UnpackBayerRow(
+                        bayer,
+                        source.data + static_cast<size_t>(y) * source.stride + bayer.RowBytes(left),
+                        width, unpacked.data() + width * i);
+            }
+            int64_t level = 0, product = 0, square = 0;
+            for (int x = 0; x < 2 * (blocks - reach); x += 2) {
+                const int first = green[0][x], second = green[1][x];
+                const int across =
+                        (green[0][x + 2 * reach] - first) * (green[1][x + 2 * reach] - second);
+                const int down = (green[2][x] - first) * (green[3][x] - second);
+                level += first + second;
+                product += across + down;
+                square += static_cast<int64_t>(across) * across + static_cast<int64_t>(down) * down;
+            }
+            sums.level += static_cast<double>(level);
+            sums.product += static_cast<double>(product);
+            sums.square += static_cast<double>(square);
+        }
+        partial[chunk] = sums;
+    });
+    Sums total;
+    for (const Sums& sums : partial) {
+        total.level += sums.level;
+        total.product += sums.product;
+        total.square += sums.square;
+    }
+    const double count = static_cast<double>(rows) * (blocks - reach) * 2.0;
+    const double level = std::max(total.level / count - source.black, 1.0);
+    // What is left of the noise must not look like a peak where there is
+    // nothing to see.
+    const double floor = 8.0 * std::sqrt(total.square) / count;
+    return (std::max(total.product / count, 0.0) + floor) / (level * level);
+}
+
 bool SoftIsp::SubmitToGpu(const Source& source, const CapturedFrame::Plane& plane,
-                          const IspParams& params, const IspOptions& options, bool half) {
+                          const IspParams& params, const IspOptions& options, bool half,
+                          double scale) {
     if (!uses_gpu() || plane.dmabuf < 0 || !GpuIsp::Supports(source.bayer)) return false;
     const auto scaled = [&](int32_t size) {
-        return std::max(static_cast<int32_t>(std::lround(size * options.scale / 2.0)) * 2, 2);
+        return std::max(static_cast<int32_t>(std::lround(size * scale / 2.0)) * 2, 2);
     };
     const GpuIsp::Job job = {
             .bayer = source.bayer,
@@ -359,8 +471,9 @@ bool SoftIsp::SubmitToGpu(const Source& source, const CapturedFrame::Plane& plan
                       params.blue_gain * params.digital_gain},
             // Sharpening noise makes it worse.
             .detail = std::clamp(1.0 - std::log2(std::max(options.gain, 1.0)) / 5.0, 0.0, 1.0),
-            .saturation = ccm_.has_value() ? 1.0 : kSaturation,
-            .ccm = ccm_.has_value() ? &*ccm_ : nullptr,
+            .saturation = has_ccm_ ? 1.0 : kSaturation,
+            .budget_ms = options.frame_time_ms * kGpuShare,
+            .rendering = &rendering_,
     };
     if (gpu_->Submit(job)) return true;
     LOG(ERROR) << "GPU failed, using the CPU from now on";
@@ -382,7 +495,7 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
         double weights = 0.0;
     };
     const BayerFormat& bayer = source.bayer;
-    const int black = source.black;
+    const double black = source.black;
     const int clipped = static_cast<int>(source.white * kClipped);
     const double range = source.white - black;
     const Rect& view = region_;
@@ -410,7 +523,7 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
                 double block = 0.0;
                 bool awb = true;
                 for (int i = 0; i < 4; ++i) {
-                    const int value = std::max(values[i] - black, 0);
+                    const double value = std::max(values[i] - black, 0.0);
                     sums.colors[static_cast<int>(bayer.pattern[i])] += value;
                     sums.clipped += values[i] >= clipped;
                     const double linear = value / range;
@@ -423,7 +536,7 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
                     ++sums.awb_blocks;
                     for (int i = 0; i < 4; ++i) {
                         sums.awb[static_cast<int>(bayer.pattern[i])] +=
-                                std::max(values[i] - black, 0);
+                                std::max(values[i] - black, 0.0);
                     }
                 }
 
@@ -515,6 +628,7 @@ void SoftIsp::ProcessFull(const Source& source, const std::array<std::vector<T>,
         thread_local std::vector<uint16_t> unpacked;
         thread_local std::vector<T> mosaic;
         thread_local std::vector<uint8_t> argb;
+        const uint8_t* gamma = gamma_.data();
         const int first = chunk * kChunkRows;
         const int rows = std::min(kChunkRows, region_.height - first);
         const size_t mosaic_stride = static_cast<size_t>(width) + 2 * kPadding;
@@ -548,11 +662,11 @@ void SoftIsp::ProcessFull(const Source& source, const std::array<std::vector<T>,
             const int y = region_.y + first + i;
             uint8_t* dst = argb.data() + static_cast<size_t>(width) * 4 * i;
             if (still) {
-                ccm ? DemosaicRow<true, true>(up, mid, down, width, bayer, y, ccm, dst)
-                    : DemosaicRow<true, false>(up, mid, down, width, bayer, y, ccm, dst);
+                ccm ? DemosaicRow<true, true>(up, mid, down, width, bayer, y, ccm, gamma, dst)
+                    : DemosaicRow<true, false>(up, mid, down, width, bayer, y, ccm, gamma, dst);
             } else {
-                ccm ? DemosaicRow<false, true>(up, mid, down, width, bayer, y, ccm, dst)
-                    : DemosaicRow<false, false>(up, mid, down, width, bayer, y, ccm, dst);
+                ccm ? DemosaicRow<false, true>(up, mid, down, width, bayer, y, ccm, gamma, dst)
+                    : DemosaicRow<false, false>(up, mid, down, width, bayer, y, ccm, gamma, dst);
             }
         }
         StoreRows(argb.data(), width, first, rows, out);
@@ -583,7 +697,7 @@ void SoftIsp::ProcessHalf(const Source& source, const std::array<std::vector<T>,
     pool_->Run(ChunkCount(out->height(), kChunkRows), [&](int chunk) {
         thread_local std::vector<uint16_t> unpacked;
         thread_local std::vector<uint8_t> argb;
-        const uint8_t* gamma = GammaTable().data();
+        const uint8_t* gamma = gamma_.data();
         const int first = chunk * kChunkRows;
         const int rows = std::min(kChunkRows, out->height() - first);
         const int out_width = width / 2;
@@ -680,8 +794,8 @@ void DemosaicBilinear(const uint8_t* mosaic, int width, int height, const BayerF
             rows[i][0] = src[1];
             rows[i][width + 1] = src[width - 2];
         }
-        DemosaicRow<false, false>(rows[0].data() + 1, rows[1].data() + 1, rows[2].data() + 1,
-                                  width, format, y, nullptr,
+        DemosaicRow<false, false>(rows[0].data() + 1, rows[1].data() + 1, rows[2].data() + 1, width,
+                                  format, y, nullptr, nullptr,
                                   argb + static_cast<size_t>(y) * width * 4);
     }
 }

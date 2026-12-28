@@ -1,0 +1,28 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+// develop.comp and scale.comp in one, for an output of the same size: without
+// the image in between it takes half of the time.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "common.glsl"
+#include "demosaic.glsl"
+#include "i420.glsl"
+
+void main() {
+    const ivec2 group = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 to = group * ivec2(8, 2);
+    if (to.x >= p.out_size.x || to.y >= p.out_size.y) return;
+    begin();
+    [[dont_unroll]] for (int side = 0; side < 2; ++side) {
+        load((p.origin + to) / 2 + ivec2(side * 2, 0));
+        for (int pair = 0; pair < 2; ++pair) {
+            const int x = pair * 2;
+            add(side * 2 + pair, finish(max(pixel(x, 0), 0.0)), finish(max(pixel(x + 1, 0), 0.0)),
+                finish(max(pixel(x, 1), 0.0)), finish(max(pixel(x + 1, 1), 0.0)));
+        }
+    }
+    store(group);
+}

@@ -5,7 +5,10 @@
 
 #include <linux/videodev2.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <random>
 
 #include <gtest/gtest.h>
 
@@ -293,6 +296,40 @@ TEST_F(SoftIspViewTest, Region) {
     EXPECT_NEAR(Metered(), 120 / 255.0, 0.03);
 }
 
+TEST_F(SoftIspViewTest, Sharpness) {
+    std::mt19937 random(1);
+    IspOptions options;
+    options.focus = {8, 8, 48, 48};
+    // The mean of a few frames of `amplitude` high waves with `noise`.
+    const auto measure = [&](double level, double amplitude, double noise) {
+        std::normal_distribution<double> deviation(0.0, noise);
+        double sum = 0.0;
+        constexpr int kFrames = 50;
+        for (int i = 0; i < kFrames; ++i) {
+            for (int y = 0; y < kSize; ++y) {
+                for (int x = 0; x < kSize; ++x) {
+                    const double wave = amplitude * std::sin((x + y) * 0.6);
+                    data_[y * kSize + x] =
+                            static_cast<uint8_t>(std::lround(level + wave + deviation(random)));
+                }
+            }
+            EXPECT_TRUE(isp_.Process(format_, frame_, {}, &image_, options));
+            sum += isp_.stats().sharpness;
+        }
+        return sum / kFrames;
+    };
+    const double sharp = measure(100.0, 20.0, 0.01);
+    // Neither noise nor the brightness matter much.
+    EXPECT_NEAR(measure(100.0, 20.0, 5.0) / sharp, 1.0, 0.15);
+    EXPECT_NEAR(measure(50.0, 10.0, 0.01) / sharp, 1.0, 0.1);
+    EXPECT_LT(measure(100.0, 0.0, 5.0), 0.15 * sharp);
+    EXPECT_LT(measure(100.0, 5.0, 0.01), 0.15 * sharp);
+
+    options.focus = {};
+    ASSERT_TRUE(isp_.Process(format_, frame_, {}, &image_, options));
+    EXPECT_EQ(isp_.stats().sharpness, 0.0);
+}
+
 TEST_F(SoftIspViewTest, SpotMetering) {
     IspOptions options;
     options.metering = {4, 4, 16, 16};
@@ -391,6 +428,23 @@ TEST_F(Isp3ATest, DarkRaisesExposureThenGain) {
     EXPECT_EQ(exposure(), 1000);
     EXPECT_EQ(gain(), 1024);
     EXPECT_DOUBLE_EQ(isp_3a_.params().digital_gain, Isp3A::kMaxDigitalGain);
+}
+
+TEST_F(Isp3ATest, DarkScenesStayDarker) {
+    // What AE makes of a scene that needs this much of the longest exposure.
+    const auto settle = [&](double needed) {
+        double luminance = 0.0;
+        for (int i = 0; i < 30; ++i) {
+            const double total = exposure() / 1000.0 * gain() / 128.0;
+            luminance = Isp3A::kTargetLuminance * total / needed;
+            Step(Stats(std::min(luminance, 0.9)));
+        }
+        return luminance * isp_3a_.params().digital_gain / Isp3A::kTargetLuminance;
+    };
+    EXPECT_NEAR(settle(0.5), 1.0, 0.16);
+    const double dark = settle(20.0);
+    EXPECT_GT(dark, 0.6);
+    EXPECT_LT(dark, 0.9);
 }
 
 TEST_F(Isp3ATest, ClippedLowersExposure) {

@@ -3,13 +3,15 @@
 // SPDX-FileCopyrightText: The LineageOS Project
 // SPDX-License-Identifier: Apache-2.0
 
-// RAW10 (4 samples in 5 bytes) to linear light: black level and gains. Every
-// texel of the mosaic holds a Bayer block, (0, 0), (1, 0), (0, 1), (1, 1). Each
-// invocation reads 4x2 samples.
+// RAW10 (4 samples in 5 bytes) to linear light: black level, lens shading and
+// gains. Each invocation reads 4x2 samples, i.e. two blocks. Also the mean
+// brightness of kSmall x kSmall blocks, to find motion in.
 layout(local_size_x = 16, local_size_y = 8) in;
 #include "common.glsl"
-layout(std430, binding = 0) readonly buffer Raw { uint raw[]; };
-layout(binding = 1, rgba16f) uniform writeonly mediump image2D mosaic;
+layout(std430, set = 0, binding = 0) readonly buffer Raw { uint raw[]; };
+layout(set = 2, binding = 1, rgba16f) uniform writeonly mediump image2D mosaic;
+layout(set = 2, binding = 8, r16f) uniform writeonly mediump image2D small_new;
+layout(set = 2, binding = 16) uniform sampler2D lens;
 
 uvec4 samples(int offset) {
     const uint i = uint(offset) >> 2, shift = (uint(offset) & 3u) * 8u;
@@ -21,18 +23,31 @@ uvec4 samples(int offset) {
            ((uvec4(low) >> uvec4(0, 2, 4, 6)) & 3u);
 }
 
+shared float light[16 * 8];  // of the two blocks of each invocation
+
 void main() {
-    // The region and what demosaicing needs around it.
-    const ivec2 first = max(p.origin - 4, 0) & ivec2(~3, ~1);
-    const ivec2 at = first + ivec2(gl_GlobalInvocationID.xy) * ivec2(4, 2);
-    if (at.x >= p.frame.x || at.y >= p.frame.y) return;
-    const int offset = p.raw_offset + at.y * p.raw_stride + at.x / 4 * 5;
-    const uvec4 top = samples(offset), bottom = samples(offset + p.raw_stride);
-    const ivec4 color = ivec4(p.red.x + p.red.y, 1 - p.red.x + p.red.y, p.red.x + 1 - p.red.y,
-                              2 - p.red.x - p.red.y);
-    const vec4 gain = vec4(p.gain[color.x], p.gain[color.y], p.gain[color.z], p.gain[color.w]);
-    for (int i = 0; i < 2; ++i) {
-        const vec4 block = vec4(top[i * 2], top[i * 2 + 1], bottom[i * 2], bottom[i * 2 + 1]);
-        imageStore(mosaic, at / 2 + ivec2(i, 0), clamp((block - p.black) * gain, 0.0, 1.0));
+    const ivec2 block = p.work.xy + ivec2(gl_GlobalInvocationID.xy) * ivec2(2, 1);
+    const int self = int(gl_LocalInvocationIndex);
+    light[self] = 0.0;
+    if (block.x < p.work.z && block.y < p.work.w) {
+        const int offset = p.raw_offset + block.y * 2 * p.raw_stride + block.x / 2 * 5;
+        const uvec4 top = samples(offset), bottom = samples(offset + p.raw_stride);
+        const vec4 gain =
+                p.gain * textureLod(lens, lens_uv(vec2(block) + vec2(1.0, 0.5)), 0.0);
+        for (int i = 0; i < 2; ++i) {
+            const vec4 value = min((vec4(top[i * 2], top[i * 2 + 1], bottom[i * 2],
+                                         bottom[i * 2 + 1]) - p.black) * gain, 1.0);
+            // Below 0 is noise, too: cutting it off would brighten the shadows.
+            imageStore(mosaic, block + ivec2(i, 0), value);
+            light[self] += dot(value, vec4(0.25));
+        }
     }
+    memoryBarrierShared();
+    barrier();
+    // One of 2x4 invocations.
+    if ((self & 0x31) != 0 || block.x >= p.work.z || block.y >= p.work.w) return;
+    float sum = 0.0;
+    for (int i = 0; i < 8; ++i) sum += light[self + (i & 1) + (i >> 1) * 16];
+    imageStore(small_new, block / kSmall,
+               vec4(sum / float(kSmall * min(kSmall, p.work.w - block.y))));
 }

@@ -18,14 +18,16 @@ cd "$(dirname "$0")"
     echo "#include <cstdint>"
     echo
     echo "namespace aidl::android::hardware::camera::mainline {"
-    for pass in Unpack Develop Scale; do
+    for pass in Prepare Unpack Motion Level Temporal Spatial Develop Direct Scale; do
         file=$(echo "$pass" | tr '[:upper:]' '[:lower:]')
         echo
         echo "inline constexpr uint32_t k${pass}Shader[] = {"
-        glslc -O --target-env=vulkan1.1 -mfmt=num "$file.comp" -o - | tr -d ' \n' |
+        code=$(glslc -O --target-env=vulkan1.1 -mfmt=num "$file.comp" -o -)
+        echo "$code" | tr -d ' \n' |
             sed 's/,/, /g' | fold -s -w 100 | sed 's/ *$//; s/^/        /'
         echo "};"
     done
     echo
     echo "}  // namespace aidl::android::hardware::camera::mainline"
-} > Shaders.h
+} > Shaders.h.new
+mv Shaders.h.new Shaders.h

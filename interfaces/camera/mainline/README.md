@@ -21,7 +21,7 @@ Verification status, known issues and what is left: `TODO.md`.
 | JPEG outputs with EXIF and thumbnail      | done |
 | Sensors behind a media controller pipeline (Qualcomm CAMSS, vimc, ...) delivering processed images | done |
 | Flash and torch (LED class devices, V4L2 flash sub-devices) | done, strobe when the driver has one |
-| Raw Bayer sensors (software ISP)          | done, basic (CPU, optionally GPU) |
+| Raw Bayer sensors (software ISP)          | done, basic on the CPU, with noise reduction and lens correction on the GPU |
 
 ## Packaging
 
@@ -272,12 +272,15 @@ own thread:
   AE and AWB report converged (or locked), with the software ISP AE also
   reports searching. Cameras with a flash run a short precapture sequence, see
   below.
-* Autofocus looks for the most contrast, first over the whole range of the
-  lens until it is past the peak, then around it, and moves to the peak of a
-  curve through these positions. Next to either end of the range it takes more
-  contrast to report focus. It waits for AE before it compares frames and holds
-  AE and AWB while it does. In continuous modes it starts over when the scene
-  changes.
+* Autofocus looks for the most contrast. The lens moves through its range
+  without stopping, a step with every frame, and each frame counts for where
+  the lens was while the AF region was exposed. Then it goes back past the
+  sharpest position in smaller steps, and there, which takes about half a
+  second at 30 fps. At the ends of the range it takes more contrast to report
+  focus. Scans that continuous AF starts wait for AE, those that the user asks
+  for do not. With the software ISP the sharpness is measured in the raw frame:
+  the two greens of a Bayer block show the same details but different noise.
+  In continuous modes it starts over when the scene changes.
 * The `BLACK` and `SOLID_COLOR` test patterns output black frames, JPEGs
   included (camera privacy mode); `SOLID_COLOR` ignores the requested color.
 * Timestamps are the driver's frame timestamps converted to
@@ -290,12 +293,12 @@ own thread:
 Raw Bayer capture modes are processed on the CPU, frame by frame:
 
 1. Black level (per-device `black_level`, by default 16 at 8 bit, i.e. 64 at
-   10 bit, as on most sensors), white balance and digital gain, and the sRGB
-   gamma curve, in one lookup table per Bayer colour. With a per-device
-   `ccm` the table is linear instead.
+   10 bit, as on most sensors), white balance and digital gain, and the tone
+   curve (by default the gamma of sRGB), in one lookup table per Bayer colour.
+   With a colour correction matrix the table is linear instead.
 2. Bilinear demosaicing with directional green interpolation for stills,
-   then the colour correction matrix in the linear
-   domain and gamma, when `ccm` is set.
+   then the colour correction matrix in the linear domain and the tone curve,
+   when `ccm` is set or the `tuning` has matrices.
 3. RGB to I420 (BT.601), with 25% extra saturation when there is no colour
    correction matrix.
 
@@ -305,7 +308,7 @@ pixel per 2x2 block) when no output of the request needs more, which is the
 usual case for preview. Statistics still come from the whole frame.
 
 Still captures soften highlights and apply gain-dependent noise reduction
-and sharpening. Lens shading remains uncorrected. Statistics of
+and sharpening. Lens shading remains uncorrected on the CPU. Statistics of
 every frame (mean per colour, clipped samples, block luminance histogram)
 drive:
 
@@ -316,8 +319,9 @@ drive:
   target, and does not apply to an AE region), with the sensor's `V4L2_CID_EXPOSURE`
   first (within the current frame length, so the frame rate is kept), then
   `V4L2_CID_ANALOGUE_GAIN` (or `V4L2_CID_GAIN`, taking its minimum as 1x),
-  then up to 4x digital gain. From 2x digital gain on, frames get longer
-  through `V4L2_CID_VBLANK`, down to the lower end of the AE target fps range.
+  then up to 4x digital gain. From 2x digital gain or 16x in total on, frames
+  get longer through `V4L2_CID_VBLANK`, down to the lower end of the AE target
+  fps range. Above 4x gain, the target gets lower by up to a third.
   Exposure compensation applies at once, also while AE is locked. It waits two frames after each change for it
   to show. Without such controls, only digital gain is used.
 
@@ -329,21 +333,56 @@ take correspondingly longer.
 
 With the `gpu_isp` property, frames are processed by Vulkan compute shaders
 instead (`isp/shaders/`). This is what makes 60 fps possible: the image has to
-be ready within 16 ms, and scaling costs nothing extra.
+be ready within 16 ms. They also do more, for video and stills alike:
+
+1. `unpack`: black level, lens shading, white balance and gain, into an image
+   with one texel per Bayer block, as linear light.
+2. `motion`: how every tile of 128x128 pixels moved since the previous frame,
+   and `level`: how much the exposure of the sensor changed.
+3. `temporal`: averages every block with the same spot of the previous 4 to 16
+   frames, as long as the difference is not more than the noise of the sensor
+   explains.
+4. `spatial`: smooths the noise that is left, colour more than brightness,
+   sharpens, and replaces defective pixels, and those for phase detection.
+5. `develop` and `scale`, or both in one as `direct`: demosaicing, colour
+   correction, tone curve and output as I420 of any size.
+
+A still is made like the frames of the preview, so it has the average of those
+before it, unless it needs another capture mode.
 
 * The Vulkan driver of the device (`vulkan.<ro.hardware.vulkan>.so`) is loaded
   directly, as `libvulkan.so` is not available to a vendor APEX. It has to be
   able to import dma-bufs, and the capture driver to export them. If anything
   is missing or fails, the CPU takes over.
-* Still captures, and packing formats the shaders do not know, remain on the
-  CPU, as do the statistics. The result is the same within rounding, except
-  that scaling is done in the same step.
+* Packing formats the shaders do not know remain on the CPU, as do the
+  statistics.
+* If frames take more than 80% of the time there is, the spatial pass looks at
+  half as many blocks; if that does not suffice it is left out, for as long as
+  the mode does not change. This happens with the largest modes.
+* For an output slightly smaller than the mode, such as 3840 of 4032 pixels, up
+  to 3% are cut off at each edge. That is faster than scaling, and sharper.
 * A mode may be enlarged by up to 25% per side for an output that no mode is
   large and fast enough for, e.g. 3264x1836 at 60 fps to 3840x2160.
 * The GPU slows down whenever it waits for a frame, and then misses the next
   one. `gpu_devfreq` keeps it at its highest clock while the camera streams.
 * The service needs access to the GPU (`gpu_device`), and to `min_freq` for
   `gpu_devfreq`.
+
+### Calibration
+
+`tuning` names a text file with what is known about the sensor and its lens.
+Everything in it is optional, `#` starts a comment. Without it the image is
+neutral, and noise reduction assumes an average sensor.
+
+| Line | Meaning |
+|------|---------|
+| `black <gain> <level>` | Black level at 10 bit, at this analogue gain; interpolated in between. |
+| `noise <shot> <read> <floor> <width>` | The variance of a sample at 10 bit is `shot * gain * signal + read * gain^2 + floor`, in the mode of this width. Others are expected to bin or split these pixels. |
+| `matrix <from> <to> <9 numbers>` | Row-major colour correction matrix for white-balanced linear RGB, for a range of colour temperatures in Kelvin; interpolated between the ranges, which have to be in order. Rows sum to 1. |
+| `matrix_dark <9 numbers>` | The same with a lot of gain: takes over between 8x and 16x. |
+| `tone <7 numbers>` | Tone curve. With `x` as the square root of linear light, it is `(t0 x + t1 x^2 + t2 x^3 + t3 x^4) / (1 + t4 x + t5 x^2 + t6 x^3)`. |
+| `lens <red\|green\|blue> <from> <to> <221 numbers>` | Gains against lens shading, 17 in each of 13 rows from the top left to the bottom right of the 4:3 field of view, for a range of colour temperatures. Modes are expected to show its whole width, and the middle of its height. |
+| `lens_dark <exponent>` | Power of these gains that remains with a lot of gain, 0 to 1. |
 
 After changing a shader run `isp/shaders/generate.sh`, which needs `glslc`.
 
@@ -444,6 +483,7 @@ adb logcat -s MainlineCamera_Discovery
 | `ae_target_percent` | int | Mean linear luminance for software auto exposure, in percent (1–100, default 24). |
 | `black_level` | int | Black level of a raw Bayer sensor in its bit depth (e.g. `64` of 1023 at 10 bit), for the software ISP. |
 | `ccm` | string | Row-major 3x3 colour correction matrix for white-balanced linear RGB, nine comma-separated numbers, rows summing to about 1, for the software ISP. |
+| `tuning` | string | Path of the [calibration](#calibration) of the sensor, for the software ISP. `black_level` and `ccm` take precedence. |
 | `order`    | int  | Camera ID sort key per facing, lower = lower ID (default 1000); set main camera lowest. |
 | `flash_led` | string | The camera's flash LEDs: comma separated LED class device names (`white:flash,yellow:flash`), or `none`. Setting it on any camera turns off the automatic assignment. |
 

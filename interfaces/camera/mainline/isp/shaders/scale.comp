@@ -4,12 +4,12 @@
 // SPDX-FileCopyrightText: The LineageOS Project
 // SPDX-License-Identifier: Apache-2.0
 
-// Developed RGB to I420 (BT.601, video range) of any size. Each invocation
+// Developed RGB to I420 (BT.601, video range) of any size, with the tone curve. Each invocation
 // makes 8x2 pixels, i.e. whole words of every plane.
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "common.glsl"
-layout(binding = 4) uniform sampler2D developed;
-layout(std430, set = 1, binding = 0) writeonly buffer Out { uint words[]; };
+layout(set = 2, binding = 19) uniform sampler2D developed;
+#include "i420.glsl"
 
 // kScale* in GpuIsp.cpp: a variant for each keeps the shaders small, which
 // matters a lot for their speed.
@@ -43,32 +43,11 @@ void main() {
     const vec2 step = vec2(p.size) / vec2(p.out_size);
     texel = 1.0 / vec2(textureSize(developed, 0));
     last = vec2(p.size) - 0.5;
-    const int row = to.y * p.y_stride + to.x;
-    uint u = 0u, v = 0u;
-    uint top[2] = uint[2](0u, 0u), bottom[2] = uint[2](0u, 0u);
-    [[dont_unroll]] for (int half_word = 0; half_word < 4; ++half_word) {
-        const int shift = 8 * half_word;
-        const ivec2 block = to + ivec2(half_word * 2, 0);
-        const mediump vec3 a = pixel(block, step);
-        const mediump vec3 b = pixel(block + ivec2(1, 0), step);
-        const mediump vec3 c = pixel(block + ivec2(0, 1), step);
-        const mediump vec3 d = pixel(block + ivec2(1, 1), step);
-        const mediump vec3 weights = vec3(65.481, 128.553, 24.966);
-        const uvec4 luma = uvec4(vec4(dot(a, weights), dot(b, weights), dot(c, weights),
-                                      dot(d, weights)) + 16.5);
-        top[half_word >> 1] |= (luma.x | luma.y << 8) << (16 * (half_word & 1));
-        bottom[half_word >> 1] |= (luma.z | luma.w << 8) << (16 * (half_word & 1));
-        const mediump vec3 mean = (a + b + c + d) * 0.25;
-        const mediump vec2 chroma = vec2(dot(mean, vec3(-37.797, -74.203, 112.0)),
-                                         dot(mean, vec3(112.0, -93.786, -18.214)));
-        const uvec2 value = uvec2(clamp(128.0 + p.saturation * chroma, 16.0, 240.0) + 0.5);
-        u |= value.x << shift;
-        v |= value.y << shift;
+    begin();
+    [[dont_unroll]] for (int pair = 0; pair < 4; ++pair) {
+        const ivec2 block = to + ivec2(pair * 2, 0);
+        add(pair, pixel(block, step), pixel(block + ivec2(1, 0), step),
+            pixel(block + ivec2(0, 1), step), pixel(block + ivec2(1, 1), step));
     }
-    words[row / 4] = top[0];
-    words[row / 4 + 1] = top[1];
-    words[(row + p.y_stride) / 4] = bottom[0];
-    words[(row + p.y_stride) / 4 + 1] = bottom[1];
-    words[(p.u_offset + group.y * p.uv_stride) / 4 + group.x] = u;
-    words[(p.v_offset + group.y * p.uv_stride) / 4 + group.x] = v;
+    store(group);
 }

@@ -13,12 +13,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
+#include <random>
+#include <string>
+#include <utility>
 
 #include <android-base/unique_fd.h>
 #include <gtest/gtest.h>
 
 #include "isp/GpuIsp.h"
 #include "isp/SoftIsp.h"
+#include "isp/Tuning.h"
 
 namespace aidl::android::hardware::camera::mainline {
 namespace {
@@ -59,18 +64,30 @@ class GpuIspTest : public ::testing::Test {
 
     void Fill(uint32_t fourcc) {
         const BayerFormat bayer = *GetBayerFormat(fourcc);
+        FillWith(fourcc, [&](int x, int y) {
+            // All different, in every direction.
+            const double u = static_cast<double>(x) / kWidth;
+            const double v = static_cast<double>(y) / kHeight;
+            const BayerColor color = bayer.ColorAt(x, y);
+            const double light = color == BayerColor::kRed    ? 0.1 + 0.5 * u
+                                 : color == BayerColor::kBlue ? 0.6 - 0.4 * v
+                                                              : 0.2 + 0.3 * u * v;
+            return 64 + light * (1023 - 64);
+        });
+    }
+
+    // `level` above black, with noise of the standard deviation `sigma`.
+    void FillNoise(double level, double sigma, std::mt19937* random) {
+        std::normal_distribution<double> noise(64.0 + level, std::max(sigma, 1e-6));
+        FillWith(V4L2_PIX_FMT_SRGGB10P, [&](int, int) { return noise(*random); });
+    }
+
+    void FillWith(uint32_t fourcc, const std::function<double(int, int)>& sample) {
         Sync(DMA_BUF_SYNC_START);
         for (int y = 0; y < kHeight; ++y) {
             uint8_t* row = data_ + kOffset + y * kStride;
             for (int x = 0; x < kWidth; ++x) {
-                // All different, in every direction.
-                const double u = static_cast<double>(x) / kWidth;
-                const double v = static_cast<double>(y) / kHeight;
-                const BayerColor color = bayer.ColorAt(x, y);
-                const double light = color == BayerColor::kRed    ? 0.1 + 0.5 * u
-                                     : color == BayerColor::kBlue ? 0.6 - 0.4 * v
-                                                                  : 0.2 + 0.3 * u * v;
-                const int value = static_cast<int>(std::lround(64 + light * (1023 - 64)));
+                const int value = std::clamp(static_cast<int>(std::lround(sample(x, y))), 0, 1023);
                 row[x / 4 * 5 + x % 4] = static_cast<uint8_t>(value >> 2);
                 uint8_t* low = &row[x / 4 * 5 + 4];
                 const int shift = x % 4 * 2;
@@ -173,16 +190,83 @@ TEST_F(GpuIspTest, Scales) {
     }
 }
 
-TEST_F(GpuIspTest, StillsUseCpu) {
+// The mean and the variance of the brightness of flat, noisy frames.
+TEST_F(GpuIspTest, AveragesFrames) {
+    std::mt19937 random(1);
+    const auto measure = [&](const I420Image& image) {
+        double sum = 0.0, square = 0.0;
+        int count = 0;
+        for (int y = 8; y < image.height() - 8; ++y) {
+            for (int x = 8; x < image.width() - 8; ++x, ++count) {
+                const double value = image.y()[y * image.y_stride() + x];
+                sum += value;
+                square += value * value;
+            }
+        }
+        const double mean = sum / count;
+        return std::pair(mean, square / count - mean * mean);
+    };
+    // Digital gain 2, then the sensor's: the brightness stays the same.
+    IspParams params = {.digital_gain = 2.0};
+    IspOptions options = {.gain = 8.0, .analogue_gain = 4.0};
+    I420Image image;
+    std::pair<double, double> first, last;
+    for (int i = 0; i < 10; ++i) {
+        // As much noise as the default of Tuning.
+        const double level = i < 5 ? 100.0 : 200.0;
+        FillNoise(level, std::sqrt(0.1 * 4.0 * level + 0.05 * 16.0 + 0.3), &random);
+        if (i == 5) params.digital_gain = 1.0;
+        ASSERT_TRUE(gpu_.Process(format_, frame_, params, &image, options));
+        last = measure(image);
+        if (i == 0) first = last;
+        EXPECT_NEAR(last.first, first.first, 2.0) << i;
+    }
+    EXPECT_LT(last.second, first.second / 2.5);
+
+    // Something else is not mixed with what was there before.
+    FillNoise(20.0, 0.0, &random);
+    ASSERT_TRUE(gpu_.Process(format_, frame_, params, &image, options));
+    ASSERT_TRUE(gpu_.Process(format_, frame_, params, &image, options));
+    const double dark = measure(image).first;
+    gpu_.ReleaseBuffers();
+    ASSERT_TRUE(gpu_.Process(format_, frame_, params, &image, options));
+    EXPECT_NEAR(measure(image).first, dark, 1.0);
+}
+
+TEST_F(GpuIspTest, LensShading) {
+    std::string text;
+    for (const char* color : {"red", "green", "blue"}) {
+        text += std::string("lens ") + color + " 1000 10000";
+        // Twice as much at the right edge.
+        for (int i = 0; i < Rendering::kLensPoints; ++i) {
+            const int x = i % Rendering::kLensWidth;
+            text += " " +
+                    std::to_string(1.0 + static_cast<double>(x) / (Rendering::kLensWidth - 1));
+        }
+        text += "\n";
+    }
+    SoftIsp isp(std::nullopt, std::nullopt, Tuning::Parse(text));
+    isp.UseGpu(GpuIsp::Create());
+    std::mt19937 random(1);
+    FillNoise(200.0, 0.0, &random);
+    I420Image image;
+    ASSERT_TRUE(isp.Process(format_, frame_, {}, &image));
+    ASSERT_TRUE(isp.uses_gpu());
+    const auto srgb = [](double v) { return 16 + 219 * (1.055 * std::pow(v, 1 / 2.4) - 0.055); };
+    const uint8_t* row = image.y() + 100 * image.y_stride();
+    for (int x = 2; x < kWidth; x += 37) {
+        EXPECT_NEAR(row[x], srgb(200.0 / 959.0 * (1.0 + (x + 0.5) / kWidth)), 2.0) << x;
+    }
+    isp.ReleaseBuffers();
+}
+
+TEST_F(GpuIspTest, Stills) {
     Fill(V4L2_PIX_FMT_SRGGB10P);
-    I420Image expected;
-    I420Image actual;
-    ASSERT_TRUE(cpu_.Process(format_, frame_, {}, &expected, {.still_gain = 1.0}));
-    ASSERT_TRUE(gpu_.Process(format_, frame_, {}, &actual, {.still_gain = 1.0}));
-    ASSERT_EQ(actual.size(), expected.size());
-    EXPECT_EQ(MaxDifference(actual.y(), actual.y_stride(), expected.y(), expected.y_stride(),
-                            expected.width(), expected.height()),
-              0);
+    I420Image image;
+    ASSERT_TRUE(gpu_.Process(format_, frame_, {}, &image, {.still_gain = 1.0}));
+    EXPECT_TRUE(gpu_.uses_gpu());
+    EXPECT_EQ(image.width(), kWidth);
+    EXPECT_EQ(image.height(), kHeight);
 }
 
 }  // namespace

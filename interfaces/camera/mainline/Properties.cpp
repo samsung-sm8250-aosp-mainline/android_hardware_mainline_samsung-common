@@ -99,6 +99,11 @@ std::optional<std::array<double, 9>> ParseCcm(const std::string& value) {
     return ccm;
 }
 
+std::optional<std::string> ParsePath(const std::string& value) {
+    if (value[0] != '/') return std::nullopt;
+    return value;
+}
+
 std::optional<std::vector<std::string>> ParseLedNames(const std::string& value) {
     if (value == "none") return std::vector<std::string>{};
     std::vector<std::string> names;
@@ -184,6 +189,7 @@ Properties::DeviceProperties Properties::LoadDeviceProperties(
         Merge(&merged.ae_target, prefix, "ae_target_percent", get, ParseAeTarget);
         Merge(&merged.black_level, prefix, "black_level", get, ParseBlackLevel);
         Merge(&merged.ccm, prefix, "ccm", get, ParseCcm);
+        Merge(&merged.tuning, prefix, "tuning", get, ParsePath);
         Merge(&merged.order, prefix, "order", get, ParseOrder);
         Merge(&merged.focal_length_mm, prefix, "focal_length_mm", get, ParsePositiveDouble);
         Merge(&merged.aperture, prefix, "aperture", get, ParsePositiveDouble);

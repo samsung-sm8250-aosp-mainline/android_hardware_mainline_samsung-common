@@ -119,6 +119,14 @@ std::shared_ptr<CameraDeviceSession> CameraDeviceSession::Create(
     return session;
 }
 
+namespace {
+
+std::unique_ptr<const Tuning> LoadTuning(const Properties::DeviceProperties& properties) {
+    return properties.tuning.has_value() ? Tuning::Load(*properties.tuning) : nullptr;
+}
+
+}  // namespace
+
 CameraDeviceSession::CameraDeviceSession(std::string name,
                                          std::shared_ptr<const CameraDescription> description,
                                          std::shared_ptr<device::ICameraDeviceCallback> callback,
@@ -134,7 +142,8 @@ CameraDeviceSession::CameraDeviceSession(std::string name,
       capture_(std::move(device), std::move(pipeline),
                description_->candidate().properties.black_level,
                description_->candidate().properties.ae_target,
-               description_->candidate().properties.ccm),
+               description_->candidate().properties.ccm,
+               LoadTuning(description_->candidate().properties)),
       flash_control_(flash_ != nullptr) {
     if (description_->candidate().gpu_isp) capture_.UseGpu(description_->candidate().gpu_devfreq);
     jpeg_context_.characteristics = &description_->characteristics();

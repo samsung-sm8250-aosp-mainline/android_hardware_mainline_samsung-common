@@ -29,8 +29,14 @@ constexpr double kAeDamping = 0.7;
 constexpr double kMaxAeStep = 4.0;
 // More clipped samples than this means overexposed, whatever the mean.
 constexpr double kMaxSaturated = 0.12;
-// Digital gain up to which the frame rate is kept.
+// Digital gain up to which the frame rate is kept, and total gain.
 constexpr double kMaxFullRateDigitalGain = 2.0;
+constexpr double kMaxFullRateGain = 16.0;
+// Above this gain the target gets lower, by this power of the gain: a dark scene
+// should look like one, rather than be full of noise. Down to a share of it.
+constexpr double kDarkGain = 4.0;
+constexpr double kDarkPower = 0.17;
+constexpr double kMinDarkTarget = 0.65;
 // Share of the target that protecting highlights must leave, so that a window
 // or a lamp does not turn everything else black.
 constexpr double kHighlightFloor = 0.5;
@@ -162,7 +168,10 @@ void Isp3A::Update(const IspStats& stats) {
     const double luminance = (0.299 * stats.red * params_.red_gain + 0.587 * stats.green +
                               0.114 * stats.blue * params_.blue_gain) *
                              params_.digital_gain * stats.metering_weight;
-    double ratio = std::min(target_luminance_ * compensation_, 1.0) / std::max(luminance, kTiny);
+    const double dark =
+            std::clamp(std::pow(gain_factor() / kDarkGain, -kDarkPower), kMinDarkTarget, 1.0);
+    double ratio =
+            std::min(target_luminance_ * dark * compensation_, 1.0) / std::max(luminance, kTiny);
     // Hold back for highlights, unless the user chose what to expose for.
     double cap = ratio;
     if (stats.highlight > 0.0) {
@@ -195,14 +204,15 @@ void Isp3A::Expose(double ratio) {
             gain_range_ ? static_cast<double>(gain_range_->maximum) / gain_range_->minimum : 1.0;
     int32_t new_exposure = exposure_;
     if (exposure_range_) {
-        // Longer frames only once the sensor's gain and some digital gain do
-        // not suffice, as they cost frame rate.
+        // Longer frames only once a lot of gain, or all there is, does not
+        // suffice, as they cost frame rate.
         const double old_scale = frame_scale();
         double scale = 1.0;
         if (frame_height_ > 0 && max_frame_scale_ > 1.0) {
-            scale = std::clamp(target / (max_gain * kMaxFullRateDigitalGain) /
-                                       std::max(base_max_exposure_, 1),
-                               1.0, max_frame_scale_);
+            scale = std::clamp(
+                    target / std::min(max_gain * kMaxFullRateDigitalGain, kMaxFullRateGain) /
+                            std::max(base_max_exposure_, 1),
+                    1.0, max_frame_scale_);
         }
         if (scale > old_scale) SetFrameScale(scale);
         // The range follows the frame length, which may have changed.
@@ -254,12 +264,18 @@ double Isp3A::exposure_fraction() const {
     return std::clamp(static_cast<double>(exposure_) / maximum, 0.0001, 1.0);
 }
 
+double Isp3A::analogue_gain() const {
+    if (!gain_range_.has_value() || gain_range_->minimum <= 0) return 1.0;
+    return std::max(static_cast<double>(gain_) / gain_range_->minimum, 1.0);
+}
+
 double Isp3A::gain_factor() const {
-    double factor = params_.digital_gain;
-    if (gain_range_.has_value() && gain_range_->minimum > 0) {
-        factor *= static_cast<double>(gain_) / gain_range_->minimum;
-    }
-    return std::max(factor, 1.0);
+    return std::max(analogue_gain() * params_.digital_gain, 1.0);
+}
+
+double Isp3A::readout_fraction() const {
+    if (frame_height_ <= 0) return 1.0;
+    return static_cast<double>(frame_height_) / (frame_height_ + vblank_);
 }
 
 }  // namespace aidl::android::hardware::camera::mainline

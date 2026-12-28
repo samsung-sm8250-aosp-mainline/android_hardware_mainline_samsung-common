@@ -1,0 +1,100 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Averages every block with the same spot of the previous frames, as far as
+// it did not change by more than the noise of the sensor explains. Also the
+// means of kSmall x kSmall blocks of the result.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "common.glsl"
+layout(set = 2, binding = 2) uniform mediump sampler2D mosaic;
+layout(set = 2, binding = 3, rgba16f) uniform writeonly mediump image2D denoised;
+layout(set = 2, binding = 5) uniform mediump sampler2D history;
+layout(set = 2, binding = 6, r8) uniform writeonly mediump image2D count;
+layout(set = 2, binding = 7) uniform mediump sampler2D old_count;
+layout(set = 2, binding = 10, rgba16f) uniform writeonly mediump image2D small_denoised;
+layout(set = 2, binding = 14) uniform sampler2D motion;
+layout(set = 2, binding = 16) uniform mediump sampler2D lens;
+
+// Not blurred by the movement: Catmull-Rom, without the corners.
+mediump vec4 between(vec2 at, vec2 texel) {
+    const vec2 center = floor(at - 0.5) + 0.5;
+    const vec2 f = at - center;
+    const vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    const vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    const vec2 w12 = w1 + w2, middle = center + w2 / w12;
+    const vec2 before = center - 1.0, after = center + 2.0;
+    vec4 sum = textureLod(history, middle * texel, 0.0) * (w12.x * w12.y);
+    sum += textureLod(history, vec2(before.x, middle.y) * texel, 0.0) * (w0.x * w12.y);
+    sum += textureLod(history, vec2(after.x, middle.y) * texel, 0.0) * (w3.x * w12.y);
+    sum += textureLod(history, vec2(middle.x, before.y) * texel, 0.0) * (w12.x * w0.y);
+    sum += textureLod(history, vec2(middle.x, after.y) * texel, 0.0) * (w12.x * w3.y);
+    return sum / (w12.x * w12.y + (w0.x + w3.x) * w12.y + w12.x * (w0.y + w3.y));
+}
+
+// Stores the block and how many frames are in it; returns the former.
+mediump vec4 average(ivec2 block) {
+    const mediump vec4 now = texelFetch(mosaic, block, 0);
+    const vec2 here = vec2(block) + 0.5;
+    const ivec2 tiles = textureSize(motion, 0);
+    const int size = kSmall * kTile;
+    const vec2 tile = clamp(here / float(size), vec2(p.work.xy / size) + 0.5,
+                            vec2((p.work.zw + size - 1) / size) - 0.5);
+    const vec2 shift = textureLod(motion, tile / vec2(tiles), 0.0).xy;
+    const vec2 at = here + shift;
+    if (p.has_history == 0 || any(lessThan(at, vec2(p.old_work.xy) + 2.0)) ||
+        any(greaterThan(at, vec2(p.old_work.zw) - 2.0))) {
+        imageStore(denoised, block, now);
+        imageStore(count, block, vec4(1.0 / 255.0));
+        return now;
+    }
+    const vec4 regain = p.regain * texelFetch(motion, ivec2(0, tiles.y - 1), 0).x;
+    const vec2 texel = 1.0 / vec2(textureSize(mosaic, 0));
+    mediump vec4 around = vec4(0.0), old_around = vec4(0.0);
+    // Each between four blocks: together, most of the 3x3 around this one.
+    for (int i = 0; i < 2; ++i) {
+        const float corner = float(i) - 0.5;
+        around += textureLod(mosaic, (here + corner) * texel, 0.0);
+        old_around += textureLod(history, (at + corner) * texel, 0.0);
+    }
+    around *= 0.5;
+    old_around *= 0.5 * regain;
+    const bool moved = any(greaterThan(abs(shift - round(shift)), vec2(0.03)));
+    const mediump vec4 old = (moved ? between(at, texel)
+                                    : texelFetch(history, ivec2(floor(at)), 0)) * regain;
+    const mediump float frames = round(texelFetch(old_count, ivec2(floor(at)), 0).x * 255.0);
+
+    const vec4 bend = textureLod(lens, lens_uv(here), 0.0);
+    const vec4 noise = bend * (p.shot * max(old_around, 0.0) + p.read * bend) + 1e-7;
+    // The surroundings average 0.16 of the noise, and tell changes better than
+    // the block alone.
+    const float spread = 1.0 + 1.0 / max(frames, 1.0);
+    const vec4 far = around - old_around, near = now - old;
+    const float change = max(dot(far * far / (0.16 * spread * noise), vec4(0.25)),
+                             0.45 * dot(near * near / (spread * noise), vec4(0.25)));
+    const float same = 1.0 - smoothstep(2.0, 5.0, change);
+    const float weight = min(frames, p.max_count - 1.0) * same;
+    const mediump vec4 result = mix(old, now, 1.0 / (weight + 1.0));
+    imageStore(denoised, block, result);
+    imageStore(count, block, vec4((floor(weight) + 1.0) / 255.0));
+    return result;
+}
+
+shared vec4 results[8 * 8];
+
+void main() {
+    const ivec2 block = p.work.xy + ivec2(gl_GlobalInvocationID.xy);
+    const int self = int(gl_LocalInvocationIndex);
+    const bool inside = all(lessThan(block, p.work.zw));
+    results[self] = inside ? average(block) : vec4(0.0);
+    memoryBarrierShared();
+    barrier();
+    if ((self & 0x1b) != 0 || !inside) return;
+    vec4 sum = vec4(0.0);
+    for (int i = 0; i < kSmall * kSmall; ++i) sum += results[self + i % kSmall + i / kSmall * 8];
+    const ivec2 size = min(ivec2(kSmall), p.work.zw - block);
+    imageStore(small_denoised, block / kSmall, sum / float(size.x * size.y));
+}

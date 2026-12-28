@@ -64,6 +64,10 @@ class Isp3A {
     double exposure_fraction() const;
     // Analogue gain over its minimum, times digital gain. Nominal.
     double gain_factor() const;
+    // That of the sensor alone.
+    double analogue_gain() const;
+    // Share of a frame it takes to read all rows.
+    double readout_fraction() const;
     // Duration of a frame relative to the one streaming started with.
     double frame_scale() const;
     // Whether AE got as close to its target as it can.
