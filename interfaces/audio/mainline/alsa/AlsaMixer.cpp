@@ -248,9 +248,8 @@ void SetPlaybackLevelUnity(int card, const std::vector<std::string>& elements) {
 
 namespace {
 
-// Standard alsamixer perceptual cubic volume curve (alsa-utils volume_mapping.c):
-// maps normalized [0.0, 1.0] to dB (in 1/100 dB) via 20 * log10(v^3) = 60 * log10(v),
-// with 1.0 capped at unity (0 dB) and 0.0 at the element's minimum.
+constexpr long kCallVolumeRangeCentiDb = 3600;
+
 void ApplyElementPlaybackVolume(snd_mixer_elem_t* elem, float clamped, bool allow_raw_fallback) {
     if (!snd_mixer_selem_has_playback_volume(elem)) return;
     long min_db = 0, max_db = 0;
@@ -258,20 +257,14 @@ void ApplyElementPlaybackVolume(snd_mixer_elem_t* elem, float clamped, bool allo
         const long top_db = std::min(0L, max_db);
         long target_db = min_db;
         if (clamped > 0.0f) {
-            const double attenuation_mdb = 6000.0 * std::log10(static_cast<double>(clamped));
-            target_db = top_db + std::lround(attenuation_mdb);
+            target_db = top_db - std::lround((1.0f - clamped) * kCallVolumeRangeCentiDb);
         }
         target_db = std::clamp(target_db, min_db, top_db);
-        long min_v = 0, max_v = 0;
-        if (snd_mixer_selem_get_playback_volume_range(elem, &min_v, &max_v) == 0 &&
-            max_v > min_v) {
-            const long raw = min_v + std::lround(static_cast<double>(target_db - min_db) *
-                                                 (max_v - min_v) / (max_db - min_db));
-            const int err = snd_mixer_selem_set_playback_volume_all(
-                    elem, std::clamp(raw, min_v, max_v));
-            LOG(INFO) << "SetPlaybackVolume: '" << snd_mixer_selem_get_name(elem) << "' raw "
-                      << std::clamp(raw, min_v, max_v) << " [" << min_v << ".." << max_v
-                      << "] err " << err;
+        long raw = 0;
+        if (snd_mixer_selem_ask_playback_dB_vol(elem, target_db, 1, &raw) == 0) {
+            const int err = snd_mixer_selem_set_playback_volume_all(elem, raw);
+            LOG(INFO) << "SetPlaybackVolume: '" << snd_mixer_selem_get_name(elem) << "' raw " << raw
+                      << " (" << target_db << " cdB) err " << err;
             return;
         }
         snd_mixer_selem_set_playback_dB_all(elem, target_db, -1);
