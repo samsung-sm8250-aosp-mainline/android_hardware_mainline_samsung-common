@@ -32,6 +32,11 @@ using ::android::base::StringPrintf;
 // Largest digital zoom (center crop and upscale).
 constexpr float kMaxDigitalZoom = 4.0f;
 
+// Longest frames that BURST_CAPTURE allows: 20 fps at the full size, 10 fps at
+// others.
+constexpr int64_t kMaxBurstFrameDurationNs = 1'000'000'000LL / 20;
+constexpr int64_t kMaxOtherFrameDurationNs = 1'000'000'000LL / 10;
+
 // V4L2 knows nothing about optics. These nominal values, a 3.6 mm wide
 // sensor behind a 70 degree (horizontal) lens at f/2.0, are typical for
 // webcams and phone front cameras; they only feed field of view
@@ -141,6 +146,16 @@ CameraDescription::CameraDescription(const CameraCandidate& candidate, int32_t f
                                 [](const auto& format) {
                                     return IsIspPixelFormat(format.fourcc);
                                 })) {}
+
+bool CameraDescription::has_burst() const {
+    if (!internal() || !has_raw() || !candidate_.gpu_isp) return false;
+    const auto& outputs = planner_.OutputSizes();
+    return std::all_of(outputs.begin(), outputs.end(), [&](const OutputSize& output) {
+        return output.min_frame_duration_ns <= (output.size == active_array()
+                                                        ? kMaxBurstFrameDurationNs
+                                                        : kMaxOtherFrameDurationNs);
+    });
+}
 
 void CameraDescription::BuildCharacteristics() {
     const Size array = planner_.MaxSize();
@@ -277,6 +292,9 @@ void CameraDescription::BuildCharacteristics() {
     std::vector<uint8_t> capabilities = {
             ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE};
     if (has_raw()) capabilities.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW);
+    if (has_burst()) {
+        capabilities.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE);
+    }
     m.Set(ANDROID_REQUEST_AVAILABLE_CAPABILITIES, capabilities);
     m.SetI32(ANDROID_REQUEST_MAX_NUM_INPUT_STREAMS, 0);
     m.Set(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS,
@@ -397,7 +415,8 @@ void CameraDescription::BuildCharacteristics() {
     m.SetI32(ANDROID_STATISTICS_INFO_MAX_FACE_COUNT, 0);
 
     // android.sync
-    m.SetI32(ANDROID_SYNC_MAX_LATENCY, ANDROID_SYNC_MAX_LATENCY_UNKNOWN);
+    m.SetI32(ANDROID_SYNC_MAX_LATENCY,
+             has_burst() ? kSyncMaxLatency : ANDROID_SYNC_MAX_LATENCY_UNKNOWN);
 
     // Every key set above, and this one.
     std::vector<int32_t> keys = m.Tags();

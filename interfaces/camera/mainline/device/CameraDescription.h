@@ -33,6 +33,11 @@ constexpr uint8_t kPipelineMaxDepth = 4;
 // flight, as requests would have to wait whenever a consumer is a little late.
 constexpr int32_t kMaxStreamBuffers = 2 * kPipelineMaxDepth;
 
+// Frames until the settings of a request show in the picture, for sensors
+// behind the software ISP (ANDROID_SYNC_MAX_LATENCY): most take a new exposure
+// two frames late. The most that BURST_CAPTURE allows.
+constexpr int32_t kSyncMaxLatency = 4;
+
 // Exposure compensation: +-3 EV in steps of 1/6 EV, fine enough for a slider.
 constexpr int32_t kAeCompensationStepsPerEv = 6;
 constexpr int32_t kMaxAeCompensation = 3 * kAeCompensationStepsPerEv;
@@ -63,6 +68,9 @@ class CameraDescription {
     int32_t jpeg_max_size() const { return jpeg_max_size_; }
     bool has_raw() const { return raw_mode_.has_value(); }
     Size raw_size() const { return raw_mode_.has_value() ? raw_mode_->size : Size{}; }
+    // Whether pictures of the largest size come fast, and with the settings
+    // asked for, as ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE needs.
+    bool has_burst() const;
     float focal_length() const { return focal_length_; }
     float aperture() const { return aperture_; }
 

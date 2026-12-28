@@ -225,6 +225,34 @@ TEST(CameraDescriptionTest, FpsRanges) {
               200'000'000);
 }
 
+TEST(CameraDescriptionTest, BurstCapture) {
+    auto burst = [](const CameraCandidate& candidate) {
+        auto description = CameraDescription::Create(candidate);
+        if (description == nullptr) return false;
+        const Metadata& m = description->characteristics();
+        const auto capabilities = U8s(m, ANDROID_REQUEST_AVAILABLE_CAPABILITIES);
+        const bool has = std::count(capabilities.begin(), capabilities.end(),
+                                    ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE) == 1;
+        // One goes with the other.
+        const auto latency = m.GetI32(ANDROID_SYNC_MAX_LATENCY);
+        EXPECT_EQ(latency, has ? 4 : ANDROID_SYNC_MAX_LATENCY_UNKNOWN);
+        return has;
+    };
+    CameraCandidate candidate = Webcam(true, Facing::kBack, 90);
+    EXPECT_FALSE(burst(candidate));
+
+    FormatDescription raw;
+    raw.fourcc = V4L2_PIX_FMT_SRGGB10P;
+    raw.sizes = {{4000, 3000, {{1, 30}}}, {1920, 1080, {{1, 60}}}};
+    candidate.formats = {raw};
+    // Not on the CPU.
+    EXPECT_FALSE(burst(candidate));
+    candidate.gpu_isp = true;
+    EXPECT_TRUE(burst(candidate));
+
+    candidate.formats[0].sizes[0].intervals = {{1, 15}};
+    EXPECT_FALSE(burst(candidate));
+}
 
 TEST(CameraDescriptionTest, RawCharacteristics) {
     CameraCandidate candidate = Webcam(true, Facing::kBack, 90);

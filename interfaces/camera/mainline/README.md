@@ -230,6 +230,11 @@ Everything is derived from what the capture node offers:
   active array, with CFA, white/black level and nominal sensitivity/exposure
   metadata. DNG uses nominal linear sRGB primaries and D65 until sensor
   calibration is available.
+* Internal raw Bayer sensors that reach 20 fps at the size of the active array
+  with the ISP on the GPU have the capability `BURST_CAPTURE`: settings show
+  in the picture at most 4 frames later. It also tells apps that a preview
+  works together with a video of the whole sensor, which is larger than any
+  recording profile.
 * Digital zoom up to 4x, center crop only.
 * Autofocus with one AF region where the sensor has a lens (VCM), otherwise
   fixed focus. One AE region with the software ISP. Exposure compensation of
