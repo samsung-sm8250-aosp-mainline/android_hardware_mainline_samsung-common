@@ -246,7 +246,7 @@ struct ModuleMainline::VoiceSession {
             StopPcmLocked();
         }
         if (new_rx != active_rx_) {
-            RestoreVolumeLocked();
+            RestoreVolumeLocked(new_rx);
             if (active_rx_) routing_->Release(*active_rx_);
             active_rx_ = new_rx;
             if (active_rx_) {
@@ -287,9 +287,20 @@ struct ModuleMainline::VoiceSession {
     }
 
     // The call volume goes to mixer controls that playback uses as well.
-    void RestoreVolumeLocked() {
-        alsa::RestorePlaybackVolume(saved_card_, saved_volume_);
-        saved_volume_.clear();
+    void RestoreVolumeLocked(const routing::Endpoint* next = nullptr) {
+        std::vector<std::string> elements;
+        if (next != nullptr && next->card == saved_card_) {
+            elements = PlaybackMixerElementsFor(*inventory_, next);
+        }
+        std::vector<alsa::SavedVolume> restore;
+        std::vector<alsa::SavedVolume> keep;
+        for (alsa::SavedVolume& volume : saved_volume_) {
+            const bool used = elements.empty() || std::find(elements.begin(), elements.end(),
+                                                            volume.element) != elements.end();
+            (used ? restore : keep).push_back(std::move(volume));
+        }
+        alsa::RestorePlaybackVolume(saved_card_, restore);
+        saved_volume_ = std::move(keep);
     }
 
     void UnmuteLocked() {
