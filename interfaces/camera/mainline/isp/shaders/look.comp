@@ -1,0 +1,18 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Turns HdrLook::around into an image, which the GPU interpolates for free.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "common.glsl"
+layout(std430, set = 0, binding = 0) readonly buffer In { vec2 around[]; };
+layout(set = 2, binding = 22, rgba16f) uniform writeonly image2D look;
+
+void main() {
+    const ivec2 first = p.work.xy / kSmall;
+    const ivec2 size = (p.work.zw - p.work.xy + kSmall - 1) / kSmall;
+    const ivec2 to = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(to, size))) return;
+    imageStore(look, first + to, vec4(around[to.y * size.x + to.x], 0.0, 0.0));
+}

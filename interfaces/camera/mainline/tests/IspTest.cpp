@@ -765,6 +765,107 @@ TEST(Isp3ASensorTest, ExposesForWholePeriodsOfTheLight) {
     EXPECT_NEAR(sensor.told.exposure, 100, 3);
 }
 
+TEST(Isp3ASensorTest, Brackets) {
+    const std::vector<double> multiples = {1.0 / 4, 1.0 / 16, 2.0, 4.0};
+    for (const int64_t told_after_ns : {500'000, 9'000'000}) {
+        // In sunlight, in a room, and in the dark.
+        for (const double needed : {100.0, 500.0, 3000.0, 1e7}) {
+            SCOPED_TRACE(needed);
+            RealSensor sensor(33'333'333, told_after_ns);
+            Isp3A isp_3a(&sensor);
+            isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+            ASSERT_TRUE(isp_3a.can_bracket());
+            Watch(&sensor, &isp_3a, needed, 60);
+            const RealSensor::Setting usual = sensor.told;
+            EXPECT_EQ(isp_3a.bracket(), -1);
+
+            isp_3a.StartBracket(multiples);
+            std::vector<int> seen;
+            for (int i = 0; i < 10; ++i) {
+                sensor.NextFrame();
+                isp_3a.BeginFrame(sensor.now_ns, sensor.now_ns + told_after_ns);
+                const double total = sensor.shown.exposure * sensor.shown.gain / 16.0;
+                // Knows what each frame shows.
+                EXPECT_DOUBLE_EQ(isp_3a.sensitivity(), total) << i;
+                EXPECT_LE(sensor.shown.gain, usual.gain);
+                EXPECT_EQ(sensor.vblank, 100);
+                const int bracket = isp_3a.bracket();
+                if (bracket < 0) {
+                    EXPECT_EQ(sensor.shown.exposure, usual.exposure) << i;
+                    continue;
+                }
+                seen.push_back(bracket);
+                const double usual_total = usual.exposure * usual.gain / 16.0;
+                const double most = 990.0 * usual.gain / 16.0;
+                const double wanted = std::min(usual_total * multiples[bracket], most);
+                // The gain has steps, and lamps have periods.
+                EXPECT_NEAR(std::log2(total / wanted), 0.0, 1.0) << bracket;
+            }
+            EXPECT_EQ(seen, (std::vector<int>{0, 1, 2, 3}));
+            EXPECT_EQ(sensor.shown.exposure, usual.exposure);
+            EXPECT_EQ(sensor.shown.gain, usual.gain);
+        }
+    }
+}
+
+TEST(Isp3ASensorTest, BracketsWithLateFrames) {
+    RealSensor sensor;
+    Isp3A isp_3a(&sensor);
+    isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+    Watch(&sensor, &isp_3a, 500.0, 60);
+    isp_3a.StartBracket({1.0 / 4, 1.0 / 16, 2.0, 4.0});
+    // Two frames at once, as something took long. No exposure gets lost.
+    sensor.NextFrame();
+    const int64_t first_ns = sensor.now_ns;
+    sensor.NextFrame();
+    isp_3a.BeginFrame(first_ns, sensor.now_ns + sensor.told_after_ns);
+    isp_3a.BeginFrame(sensor.now_ns, sensor.now_ns + sensor.told_after_ns + 1'000'000);
+    std::vector<int> seen;
+    for (int i = 0; i < 10; ++i) {
+        sensor.NextFrame();
+        isp_3a.BeginFrame(sensor.now_ns, sensor.now_ns + sensor.told_after_ns);
+        EXPECT_DOUBLE_EQ(isp_3a.sensitivity(), sensor.shown.exposure * sensor.shown.gain / 16.0);
+        if (isp_3a.bracket() >= 0) seen.push_back(isp_3a.bracket());
+    }
+    EXPECT_EQ(seen, (std::vector<int>{0, 1, 2, 3}));
+
+    // Those that are added go on counting.
+    isp_3a.StartBracket({1.0 / 16});
+    seen.clear();
+    for (int i = 0; i < 6; ++i) {
+        sensor.NextFrame();
+        isp_3a.BeginFrame(sensor.now_ns, sensor.now_ns + sensor.told_after_ns);
+        if (isp_3a.bracket() >= 0) seen.push_back(isp_3a.bracket());
+    }
+    EXPECT_EQ(seen, std::vector<int>{4});
+}
+
+TEST(Isp3ASensorTest, StopsBrackets) {
+    RealSensor sensor;
+    Isp3A isp_3a(&sensor);
+    isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+    Watch(&sensor, &isp_3a, 500.0, 60);
+    const RealSensor::Setting usual = sensor.told;
+    isp_3a.StartBracket({0.25, 0.25, 0.25, 0.25});
+    sensor.NextFrame();
+    isp_3a.BeginFrame(sensor.now_ns, sensor.now_ns);
+    EXPECT_LT(sensor.told.exposure, usual.exposure);
+    isp_3a.StopBracket();
+    sensor.NextFrame();
+    isp_3a.BeginFrame(sensor.now_ns, sensor.now_ns);
+    EXPECT_EQ(sensor.told.exposure, usual.exposure);
+    EXPECT_EQ(sensor.told.gain, usual.gain);
+}
+
+TEST(Isp3ASensorTest, NoBracketsWithoutControls) {
+    Isp3A isp_3a(nullptr);
+    isp_3a.Start(RealSensor::kHeight, 33'333'333, 0);
+    EXPECT_FALSE(isp_3a.can_bracket());
+    isp_3a.StartBracket({0.25});
+    isp_3a.BeginFrame(1, 1);
+    EXPECT_EQ(isp_3a.bracket(), -1);
+}
+
 TEST(Isp3ASensorTest, KeepsTheBrightnessOverRestarts) {
     RealSensor sensor;
     Isp3A isp_3a(&sensor);

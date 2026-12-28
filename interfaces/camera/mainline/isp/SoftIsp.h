@@ -132,6 +132,18 @@ class SoftIsp {
     bool Process(const CaptureFormat& format, const CapturedFrame& frame, const IspParams& params,
                  I420Image* out, const IspOptions& options = {});
 
+    // Makes the last image again, with more of the light than one exposure can show:
+    // first starts with it, then merges frames of other exposures, and in the end
+    // renders `out`. Only the GPU can do that. When any of this fails, the image that
+    // there already is stays valid.
+    bool StartHdr();
+    // `options` are those the frame would be processed with, `ratio` is how much more
+    // the sensor made of the light in the first image.
+    bool MergeHdr(const CaptureFormat& format, const CapturedFrame& frame,
+                  const IspOptions& options, double ratio);
+    // `exposure`: how much brighter than the first image to make it.
+    bool FinishHdr(double exposure, I420Image* out);
+
     // Null when there is none.
     const Tuning* tuning() const { return tuning_.get(); }
     const IspStats& stats() const { return stats_; }
@@ -176,6 +188,9 @@ class SoftIsp {
         int white;
     };
 
+    // Nothing if the frame is unusable.
+    std::optional<Source> MakeSource(const CaptureFormat& format, const CapturedFrame& frame,
+                                     double analogue_gain) const;
     void GatherStats(const Source& source, const IspOptions& options);
     // Fills the statistics of zones. `zone` gives the sums of one: red, green, blue
     // and the greens next to red, or null.

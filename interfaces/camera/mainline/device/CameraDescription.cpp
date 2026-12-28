@@ -229,9 +229,23 @@ void CameraDescription::BuildCharacteristics() {
               std::vector<uint8_t>{ANDROID_CONTROL_AF_MODE_OFF});
     }
     m.Set(ANDROID_CONTROL_AVAILABLE_EFFECTS, std::vector<uint8_t>{ANDROID_CONTROL_EFFECT_MODE_OFF});
-    m.Set(ANDROID_CONTROL_AVAILABLE_MODES, std::vector<uint8_t>{ANDROID_CONTROL_MODE_AUTO});
-    m.Set(ANDROID_CONTROL_AVAILABLE_SCENE_MODES,
-          std::vector<uint8_t>{ANDROID_CONTROL_SCENE_MODE_DISABLED});
+    if (has_hdr()) {
+        m.Set(ANDROID_CONTROL_AVAILABLE_MODES,
+              std::vector<uint8_t>{ANDROID_CONTROL_MODE_AUTO, ANDROID_CONTROL_MODE_USE_SCENE_MODE});
+        m.Set(ANDROID_CONTROL_AVAILABLE_SCENE_MODES,
+              std::vector<uint8_t>{ANDROID_CONTROL_SCENE_MODE_HDR});
+        // AE, AWB and AF modes. In fact those of the request stay in use, so that the
+        // flash and touching the screen to focus still work.
+        const uint8_t af_mode = has_focus() ? ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                                            : ANDROID_CONTROL_AF_MODE_OFF;
+        m.Set(ANDROID_CONTROL_SCENE_MODE_OVERRIDES,
+              std::vector<uint8_t>{ANDROID_CONTROL_AE_MODE_ON, ANDROID_CONTROL_AWB_MODE_AUTO,
+                                   af_mode});
+    } else {
+        m.Set(ANDROID_CONTROL_AVAILABLE_MODES, std::vector<uint8_t>{ANDROID_CONTROL_MODE_AUTO});
+        m.Set(ANDROID_CONTROL_AVAILABLE_SCENE_MODES,
+              std::vector<uint8_t>{ANDROID_CONTROL_SCENE_MODE_DISABLED});
+    }
     m.Set(ANDROID_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
           std::vector<uint8_t>{ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF});
     m.Set(ANDROID_CONTROL_AWB_AVAILABLE_MODES, std::vector<uint8_t>{ANDROID_CONTROL_AWB_MODE_AUTO});

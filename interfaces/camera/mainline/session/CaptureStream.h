@@ -82,6 +82,13 @@ class CaptureStream {
     // unpacked sensor samples of the same frame.
     ::android::base::Result<int64_t> Capture(I420Image* image, int64_t not_before_ns = 0,
                                              RawFrame* raw = nullptr);
+    // An HDR image is made of several frames. StartHdr() tells the sensor to expose
+    // those after the next one or two differently. Capture() then returns one with the
+    // usual exposure, and FinishHdr() waits for the others and merges them into the
+    // same image. False if that was not possible, which leaves the image as it is.
+    void StartHdr();
+    ::android::base::Result<bool> FinishHdr(I420Image* image);
+
     SensorSettings sensor_settings() const { return last_settings_; }
     // Where `region` of the frame is in the last image.
     Rect ToImage(const Rect& region) const;
@@ -116,11 +123,14 @@ class CaptureStream {
     std::array<float, 4> metering_region_ = {0.0f, 0.0f, 0.0f, 0.0f};
     bool ae_locked_ = false;
     bool still_capture_ = false;
+    bool hdr_started_ = false;
     // Differs from the mode's size when a pipeline stage scales.
     Size frame_size_;
     CaptureMode mode_;
     std::optional<CaptureFormat> format_;
     bool Convert(const CapturedFrame& frame, I420Image* image);
+    // What to know about the exposure of the current frame.
+    void SetExposure(IspOptions* options) const;
     int64_t FrameDurationNs() const;
     SensorSettings CurrentSettings() const;
     SensorSettings last_settings_;

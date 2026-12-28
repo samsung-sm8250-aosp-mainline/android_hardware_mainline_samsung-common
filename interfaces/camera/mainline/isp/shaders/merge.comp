@@ -1,0 +1,161 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Adds up frames of different exposures to an HDR image, in the brightness of the
+// reference, which is the frame denoised last. Every block of a frame counts as much
+// as there is light in it, and not at all where it is cut off, or where something
+// else is in the way.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "common.glsl"
+layout(constant_id = 0) const int kMode = 0;
+// Starts with the reference; adds a frame; or measures the result, for HdrLook.
+const int kStart = 0, kAdd = 1, kMeasure = 2;
+layout(std430, set = 1, binding = 0) writeonly buffer Out { uint words[]; };
+layout(set = 2, binding = 2) uniform sampler2D mosaic;
+layout(set = 2, binding = 5) uniform sampler2D history;
+layout(set = 2, binding = 7) uniform sampler2D old_count;
+layout(set = 2, binding = 10, rgba16f) uniform writeonly image2D small_denoised;
+layout(set = 2, binding = 14) uniform sampler2D motion;
+layout(set = 2, binding = 16) uniform sampler2D lens;
+layout(set = 2, binding = 20, rgba16f) uniform image2D merged;
+// How many frames like the reference it is worth, as far as noise is concerned, in
+// 1 / kWorth.
+layout(set = 2, binding = 21, r16f) uniform image2D worth;
+
+const float kWhite = 1023.0;
+
+float highest(vec4 v) { return max(max(v.x, v.y), max(v.z, v.w)); }
+
+// Whether samples are below what they are cut off at.
+float whole(vec4 v, vec4 white) { return 1.0 - smoothstep(0.80, 0.97, highest(v / white)); }
+
+// Not blurred by the movement: Catmull-Rom, without the corners. Next to something
+// much brighter it would go too far.
+vec4 between(vec2 at, vec2 texel) {
+    const vec2 center = floor(at - 0.5) + 0.5;
+    const vec2 f = at - center;
+    const vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    const vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    const vec2 w12 = w1 + w2, middle = center + w2 / w12;
+    const vec2 before = center - 1.0, after = center + 2.0;
+    vec4 sum = textureLod(mosaic, middle * texel, 0.0) * (w12.x * w12.y);
+    sum += textureLod(mosaic, vec2(before.x, middle.y) * texel, 0.0) * (w0.x * w12.y);
+    sum += textureLod(mosaic, vec2(after.x, middle.y) * texel, 0.0) * (w3.x * w12.y);
+    sum += textureLod(mosaic, vec2(middle.x, before.y) * texel, 0.0) * (w12.x * w0.y);
+    sum += textureLod(mosaic, vec2(middle.x, after.y) * texel, 0.0) * (w12.x * w3.y);
+    sum /= w12.x * w12.y + (w0.x + w3.x) * w12.y + w12.x * (w0.y + w3.y);
+    const ivec2 corner = ivec2(center);
+    const vec4 a = texelFetch(mosaic, corner, 0), b = texelFetch(mosaic, corner + ivec2(1, 0), 0);
+    const vec4 c = texelFetch(mosaic, corner + ivec2(0, 1), 0);
+    const vec4 d = texelFetch(mosaic, corner + 1, 0);
+    return clamp(sum, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+}
+
+void start(ivec2 block) {
+    const vec4 value = texelFetch(history, block, 0);
+    const vec4 bend = textureLod(lens, lens_uv(vec2(block) + 0.5), 0.0);
+    const vec4 white = min((kWhite - p.black) * p.gain * bend, 1.0);
+    const float frames = max(round(texelFetch(old_count, block, 0).x * 255.0), 1.0);
+    imageStore(merged, block, value);
+    // Better than nothing.
+    imageStore(worth, block, vec4(frames * max(whole(value, white), 1e-5) * kWorth));
+}
+
+void add(ivec2 block) {
+    const vec2 here = vec2(block) + 0.5;
+    const ivec2 tiles = textureSize(motion, 0);
+    const int size = kSmall * kTile;
+    const vec2 tile = clamp(here / float(size), vec2(p.work.xy / size) + 0.5,
+                            vec2((p.work.zw + size - 1) / size) - 0.5);
+    const vec2 shift = textureLod(motion, tile / vec2(tiles), 0.0).xy;
+    const vec2 at = here + shift;
+    if (any(lessThan(at, vec2(p.old_work.xy) + 2.0)) ||
+        any(greaterThan(at, vec2(p.old_work.zw) - 2.0))) {
+        return;
+    }
+    // Far off what it should be, it is not the exposure that it was thought to be.
+    const float level = texelFetch(motion, ivec2(0, tiles.y - 1), 0).x;
+    if (abs(log2(level)) > 0.6) return;
+
+    const vec2 texel = 1.0 / vec2(textureSize(mosaic, 0));
+    vec4 around[2], other[2];
+    for (int i = 0; i < 2; ++i) {
+        const float corner = float(i) - 0.5;
+        around[i] = textureLod(mosaic, (at + corner) * texel, 0.0) * level;
+        other[i] = textureLod(history, (here + corner) * texel, 0.0);
+    }
+    const bool moved = any(greaterThan(abs(shift - round(shift)), vec2(0.03)));
+    const vec4 now = (moved ? between(at, texel) : texelFetch(mosaic, ivec2(floor(at)), 0)) * level;
+    const vec4 reference = texelFetch(history, block, 0);
+    const float frames = max(round(texelFetch(old_count, block, 0).x * 255.0), 1.0);
+
+    const vec4 bend = textureLod(lens, lens_uv(here), 0.0);
+    // `p.gain` is that of the frame.
+    const vec4 white = min((kWhite - p.black) * p.gain * bend, p.limit);
+    const vec4 other_white = min((kWhite - p.black) * p.gain / p.ratio * bend, 1.0);
+    const float valid = whole(max(now, max(around[0], around[1])), white);
+
+    // Up to what both of them show, they should be the same, but for the noise and
+    // a little more: the lens scatters light, and nothing is ever aligned perfectly.
+    const vec4 both = kComparable * min(white, other_white);
+    const vec4 near = min(now, both) - min(reference, both);
+    const vec4 far = (min(around[0], both) + min(around[1], both) - min(other[0], both) -
+                      min(other[1], both)) * 0.5;
+    const vec4 light = max((around[0] + around[1]) * 0.5, 0.0);
+    const vec4 noise = bend * (p.shot * light + p.read * bend) + 1e-7;
+    const vec4 other_noise = bend * (p.other_shot * light + p.other_read * bend) + 1e-7;
+    const vec4 total = noise + other_noise / frames;
+    const vec4 level_error = 0.05 * min(light, both);
+    const vec4 edge = 0.25 * (abs(min(around[0], both) - min(around[1], both)) +
+                              abs(min(other[0], both) - min(other[1], both)));
+    const vec4 slack = level_error * level_error + edge * edge;
+    const float change = max(dot(far * far / (0.16 * total + slack), vec4(0.25)),
+                             0.45 * dot(near * near / (total + slack), vec4(0.25)));
+    const float same = 1.0 - smoothstep(2.0, 5.0, change);
+
+    // Of what is too bright for all of them, the darkest one is right about the most.
+    const float least = p.ratio > 1.0 ? 1e-4 * p.ratio : 0.0;
+    const float weight =
+            same * max(valid, least) * dot(other_noise / noise, vec4(0.25)) * kWorth;
+    if (weight <= 0.0) return;
+    const float before = imageLoad(worth, block).x;
+    const float sum = before + weight;
+    imageStore(merged, block, mix(imageLoad(merged, block), now, weight / sum));
+    imageStore(worth, block, vec4(sum));
+}
+
+shared vec4 values[8 * 8];
+
+void measure(ivec2 block) {
+    const int self = int(gl_LocalInvocationIndex);
+    const bool inside = all(lessThan(block, p.work.zw));
+    values[self] = inside ? imageLoad(merged, block) : vec4(0.0);
+    memoryBarrierShared();
+    barrier();
+    if ((self & 0x1b) != 0 || !inside) return;
+    vec4 sum = vec4(0.0);
+    for (int i = 0; i < kSmall * kSmall; ++i) sum += values[self + i % kSmall + i / kSmall * 8];
+    const ivec2 size = min(ivec2(kSmall), p.work.zw - block);
+    const vec4 mean = sum / float(size.x * size.y);
+    imageStore(small_denoised, block / kSmall, mean);
+    const ivec2 to = (block - p.work.xy) / kSmall;
+    const int columns = (p.work.z - p.work.x + kSmall - 1) / kSmall;
+    words[to.y * columns + to.x] = floatBitsToUint(brightness(mean));
+}
+
+void main() {
+    const ivec2 block = p.work.xy + ivec2(gl_GlobalInvocationID.xy);
+    if (kMode == kMeasure) {
+        measure(block);
+    } else if (all(lessThan(block, p.work.zw))) {
+        if (kMode == kStart) {
+            start(block);
+        } else {
+            add(block);
+        }
+    }
+}

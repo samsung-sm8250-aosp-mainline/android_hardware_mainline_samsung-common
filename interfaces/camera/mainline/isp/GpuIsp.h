@@ -13,6 +13,7 @@
 #include "convert/Image.h"
 #include "device/StreamPlanner.h"
 #include "isp/BayerFormat.h"
+#include "isp/HdrLook.h"
 #include "isp/Tuning.h"
 
 namespace aidl::android::hardware::camera::mainline {
@@ -66,6 +67,17 @@ class GpuIsp {
     // Waits for the job and lends its result to `out`. The memory is reused
     // once no image refers to it.
     virtual bool Finish(I420Image* out) = 0;
+
+    // An HDR image is that of the last job, which has to be finished, made again
+    // after merging it with frames of other exposures. Each of these waits for the
+    // GPU, and is false when it failed.
+    virtual bool StartHdr() = 0;
+    // Only the buffer, the levels and the noise of `job` matter. `ratio` is how much
+    // more the sensor made of the light in the last job.
+    virtual bool MergeHdr(const Job& job, double ratio) = 0;
+    // What MakeHdrLook() needs to know.
+    virtual bool MeasureHdr(HdrLight* light) = 0;
+    virtual bool FinishHdr(const HdrLook& look, I420Image* out) = 0;
     // Lets go of the capture buffers seen so far, and forgets the previous
     // frames. To be called before the buffers are freed.
     virtual void ReleaseBuffers() = 0;

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <vector>
 
 #include "isp/FlickerDetector.h"
 #include "isp/SoftIsp.h"
@@ -68,6 +69,22 @@ class Isp3A {
     void BeginFrame(int64_t timestamp_ns, int64_t now_ns);
     // Feeds the statistics of this frame.
     void Update(const IspStats& stats);
+    // Exposes the next frames with other multiples of the light, one after the other,
+    // and then as before again. Neither gets the sensor more gain nor the frames
+    // longer than now. While they come in, only BeginFrame() should be called. More can be
+    // added until StopBracket(), which leaves out what the sensor has not been told yet.
+    void StartBracket(const std::vector<double>& multiples);
+    void StopBracket() {
+        multiples_.clear();
+        next_multiple_ = 0;
+    }
+    // Which of these the current frame has, or -1.
+    int bracket() const { return shown_.bracket; }
+    // Whether the sensor can do that.
+    bool can_bracket() const { return exposure_range_.has_value() && line_ns_ > 0.0; }
+    // How much brighter AE would have made the image without highlights to protect.
+    double held_back() const { return held_back_; }
+
     // The light changes a lot now, e.g. from a flash: follow at once.
     void Hurry() { started_ = false; }
 
@@ -96,6 +113,7 @@ class Isp3A {
         double exposure = 1.0;  // lines
         double gain = 1.0;      // over the minimum
         double digital = 1.0;
+        int bracket = -1;  // see StartBracket()
 
         double total() const { return exposure * gain * digital; }
     };
@@ -107,6 +125,9 @@ class Isp3A {
     std::optional<std::array<double, 3>> FindWhite(const IspStats& stats) const;
     // Tells the sensor to expose for `total_`.
     void Program(int64_t now_ns);
+    void ProgramBracket(int index, int64_t now_ns);
+    // Sets the sensor's gain to `factor`, or less; returns what it is.
+    double SetGain(double factor, double max_gain);
     // The exposure time for `total` when frames allow for `maximum` lines.
     double ChooseExposure(double total, double minimum, double maximum) const;
     // Sets the vertical blanking for frames `scale` times as long.
@@ -133,6 +154,11 @@ class Isp3A {
     double total_ = 0.0;
     // Of the last streaming, in seconds instead of lines; 0 for none.
     double last_total_ = 0.0;
+    std::vector<double> multiples_;
+    size_t next_multiple_ = 0;
+    // What they are multiples of.
+    Setting bracket_base_;
+    double held_back_ = 1.0;
     // Approaching the target. Not every little change is worth it.
     bool moving_ = false;
     bool started_ = false;

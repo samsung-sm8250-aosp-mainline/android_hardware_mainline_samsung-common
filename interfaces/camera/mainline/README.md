@@ -239,6 +239,8 @@ Everything is derived from what the capture node offers:
 * Autofocus with one AF region where the sensor has a lens (VCM), otherwise
   fixed focus. One AE region with the software ISP. Exposure compensation of
   +-3 EV in steps of 1/6 EV. No manual sensor or post processing controls.
+* Sensors behind a media controller with the ISP on the GPU have the scene mode
+  `HDR`, see [HDR photos](#hdr-photos).
 * With a flash (see [Flash and torch](#flash-and-torch)): `FLASH_INFO_AVAILABLE`,
   the AE modes `ON_AUTO_FLASH` and `ON_ALWAYS_FLASH`, and torch strength
   levels when the LEDs have more than one.
@@ -395,6 +397,32 @@ before it, unless it needs another capture mode.
   one. `gpu_devfreq` keeps it at its highest clock while the camera streams.
 * The service needs access to the GPU (`gpu_device`), and to `min_freq` for
   `gpu_devfreq`.
+
+### HDR photos
+
+A still capture with the scene mode `HDR` (and the control mode
+`USE_SCENE_MODE`) is merged from at least five exposures:
+
+1. The first one is an ordinary still, so there is no more shutter lag. It is
+   what the others are aligned to, and the result if anything goes wrong.
+2. The sensor is told to expose the next frames with -2, -4, +1 and +2 EV, one
+   after the other at its usual frame rate. The longer ones are only longer as
+   far as the frame rate allows for it, and never use more gain: in the dark
+   they just have less noise together. Frames between these are merged as well,
+   and an exposure whose frame got lost is repeated once.
+3. `merge`: every frame is aligned to the first one by tiles of 128x128 pixels.
+   What moved, or is too bright for the exposure, does not count. The rest is
+   averaged by how little noise it has.
+4. `HdrLook` finds out how to show that on an ordinary screen, from a small
+   version of it: the brightest parts have to become darker, shadows brighter,
+   and what a lot of the image consists of, such as a cloudy sky, keeps its
+   contrast. A guided filter keeps this from making halos around edges. `spatial`
+   applies it.
+
+It takes about 0.3 s, in which the preview stands still. An image without
+anything too bright stays as it is, apart from less noise. Photos with the flash
+and those with a `RAW_SENSOR` output are not merged. The AE and AF modes of the
+request stay in use, whatever `ANDROID_CONTROL_SCENE_MODE_OVERRIDES` says.
 
 ### Calibration
 

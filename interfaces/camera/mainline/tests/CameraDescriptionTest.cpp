@@ -254,6 +254,42 @@ TEST(CameraDescriptionTest, BurstCapture) {
     EXPECT_FALSE(burst(candidate));
 }
 
+TEST(CameraDescriptionTest, HdrSceneMode) {
+    CameraCandidate candidate = Webcam(true, Facing::kBack, 90);
+    FormatDescription raw;
+    raw.fourcc = V4L2_PIX_FMT_SRGGB10P;
+    raw.sizes = {{4000, 3000, {{1, 30}}}};
+    candidate.formats = {raw};
+    candidate.gpu_isp = true;
+    auto description = CameraDescription::Create(candidate);
+    ASSERT_NE(description, nullptr);
+    // There is no sensor to give other exposures to.
+    EXPECT_FALSE(description->has_hdr());
+    EXPECT_EQ(U8s(description->characteristics(), ANDROID_CONTROL_AVAILABLE_SCENE_MODES),
+              std::vector<uint8_t>{ANDROID_CONTROL_SCENE_MODE_DISABLED});
+    EXPECT_FALSE(
+            description->characteristics().Find(ANDROID_CONTROL_SCENE_MODE_OVERRIDES).has_value());
+
+    candidate.pipeline = std::make_shared<MediaPipeline>();
+    for (const bool has_focus : {false, true}) {
+        candidate.has_focus = has_focus;
+        description = CameraDescription::Create(candidate);
+        ASSERT_NE(description, nullptr);
+        EXPECT_TRUE(description->has_hdr());
+        const Metadata& m = description->characteristics();
+        EXPECT_EQ(U8s(m, ANDROID_CONTROL_AVAILABLE_SCENE_MODES),
+                  std::vector<uint8_t>{ANDROID_CONTROL_SCENE_MODE_HDR});
+        const auto modes = U8s(m, ANDROID_CONTROL_AVAILABLE_MODES);
+        EXPECT_EQ(modes, (std::vector<uint8_t>{ANDROID_CONTROL_MODE_AUTO,
+                                               ANDROID_CONTROL_MODE_USE_SCENE_MODE}));
+        const auto overrides = U8s(m, ANDROID_CONTROL_SCENE_MODE_OVERRIDES);
+        ASSERT_EQ(overrides.size(), 3u);
+        // Has to be one that there is.
+        const auto af_modes = U8s(m, ANDROID_CONTROL_AF_AVAILABLE_MODES);
+        EXPECT_EQ(std::count(af_modes.begin(), af_modes.end(), overrides[2]), 1);
+    }
+}
+
 TEST(CameraDescriptionTest, RawCharacteristics) {
     CameraCandidate candidate = Webcam(true, Facing::kBack, 90);
     FormatDescription raw;

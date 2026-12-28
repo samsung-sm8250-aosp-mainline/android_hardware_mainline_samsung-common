@@ -69,6 +69,9 @@ RequestSettings ParseSettings(const Metadata& settings, const CameraDescription&
                                         .value_or(ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
     parsed.still_capture = settings.GetU8(ANDROID_CONTROL_CAPTURE_INTENT) ==
                            ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE;
+    parsed.hdr = description.has_hdr() && parsed.still_capture &&
+                 settings.GetU8(ANDROID_CONTROL_MODE) == ANDROID_CONTROL_MODE_USE_SCENE_MODE &&
+                 settings.GetU8(ANDROID_CONTROL_SCENE_MODE) == ANDROID_CONTROL_SCENE_MODE_HDR;
 
     const uint8_t default_af = description.has_focus()
                                        ? ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE

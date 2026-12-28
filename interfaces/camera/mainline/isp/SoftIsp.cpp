@@ -261,29 +261,53 @@ void SoftIsp::BuildLuts(const BayerFormat& bayer, double black, const IspParams&
     lut_still_ = still;
 }
 
-bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
-                      const IspParams& params, I420Image* out, const IspOptions& options) {
-    stats_ = {};
+std::optional<SoftIsp::Source> SoftIsp::MakeSource(const CaptureFormat& format,
+                                                   const CapturedFrame& frame,
+                                                   double analogue_gain) const {
     const auto bayer = GetBayerFormat(format.fourcc);
     if (!bayer.has_value() || frame.error || frame.planes.size() != 1 ||
         format.planes.size() != 1) {
-        return false;
+        return std::nullopt;
     }
     // Whole 2x2 blocks only.
     const uint32_t width = format.width & ~1u;
     const uint32_t height = format.height & ~1u;
-    if (width < 2 || height < 2) return false;
+    if (width < 2 || height < 2) return std::nullopt;
     const uint32_t row_bytes = bayer->RowBytes(width);
     const uint32_t stride = std::max(format.planes[0].bytes_per_line, row_bytes);
     const size_t needed = static_cast<size_t>(stride) * (height - 1) + row_bytes;
     if (!frame.planes[0].data || frame.planes[0].bytes_used < needed) {
         LOG(DEBUG) << "dropping short raw frame " << frame.sequence << " ("
                    << frame.planes[0].bytes_used << " of " << needed << " bytes)";
-        return false;
+        return std::nullopt;
     }
+    const int white = (1 << bayer->bits) - 1;
+    const double unit = std::exp2(bayer->bits - 10);
+    double black = 64.0 * unit;
+    if (black_level_.has_value()) {
+        black = *black_level_;
+    } else if (tuning_ != nullptr) {
+        black = tuning_->BlackLevel(analogue_gain, 64.0) * unit;
+    }
+    return Source{
+            .bayer = *bayer,
+            .data = frame.planes[0].data,
+            .stride = stride,
+            .width = static_cast<int>(width),
+            .height = static_cast<int>(height),
+            .black = std::clamp(black, 0.0, white - 1.0),
+            .white = white,
+    };
+}
 
-    const int w = static_cast<int>(width);
-    const int h = static_cast<int>(height);
+bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
+                      const IspParams& params, I420Image* out, const IspOptions& options) {
+    stats_ = {};
+    const auto usable = MakeSource(format, frame, options.analogue_gain);
+    if (!usable.has_value()) return false;
+    const Source& source = *usable;
+    const int w = source.width;
+    const int h = source.height;
     // Binned output also has to have an even size.
     const bool half = options.half && w >= 4 && h >= 4;
     const bool still = !half && options.still_gain > 0.0;
@@ -315,24 +339,6 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
     }
 
     if (pool_ == nullptr) pool_ = std::make_unique<WorkerPool>();
-    const int white = (1 << bayer->bits) - 1;
-    const double unit = std::exp2(bayer->bits - 10);
-    double black = 64.0 * unit;
-    if (black_level_.has_value()) {
-        black = *black_level_;
-    } else if (tuning_ != nullptr) {
-        black = tuning_->BlackLevel(options.analogue_gain, 64.0) * unit;
-    }
-    black = std::clamp(black, 0.0, white - 1.0);
-    const Source source = {
-            .bayer = *bayer,
-            .data = frame.planes[0].data,
-            .stride = stride,
-            .width = w,
-            .height = h,
-            .black = black,
-            .white = white,
-    };
     // Its memory may be needed for the new image.
     out->Release();
     // The statistics are gathered meanwhile.
@@ -351,7 +357,7 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
         gpu_failed_ = true;
     }
 
-    BuildLuts(*bayer, black, params, still);
+    BuildLuts(source.bayer, source.black, params, still);
     const int binning = half ? 2 : 1;
     out->Resize(region_.width / binning, region_.height / binning);
     out->full_range = false;
@@ -385,6 +391,37 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
         if (!has_ccm_) Saturate(out, 0, out->height() / 2);
     }
     return true;
+}
+
+bool SoftIsp::StartHdr() {
+    return uses_gpu() && gpu_->StartHdr();
+}
+
+bool SoftIsp::MergeHdr(const CaptureFormat& format, const CapturedFrame& frame,
+                       const IspOptions& options, double ratio) {
+    const auto source = MakeSource(format, frame, options.analogue_gain);
+    if (!source.has_value() || !uses_gpu() || frame.planes[0].dmabuf < 0) return false;
+    static const Tuning kNeutral;
+    const Tuning& tuning = tuning_ != nullptr ? *tuning_ : kNeutral;
+    const Rendering noise =
+            tuning.Render(1.0, 1.0, options.analogue_gain, options.gain, source->width);
+    GpuIsp::Job job;
+    job.bayer = source->bayer;
+    job.dmabuf = frame.planes[0].dmabuf;
+    job.dmabuf_size = frame.planes[0].dmabuf_size;
+    job.offset = static_cast<uint32_t>(frame.planes[0].dmabuf_offset);
+    job.stride = source->stride;
+    job.frame = {source->width, source->height};
+    job.black = source->black;
+    job.white = source->white;
+    job.rendering = &noise;
+    return gpu_->MergeHdr(job, ratio);
+}
+
+bool SoftIsp::FinishHdr(double exposure, I420Image* out) {
+    HdrLight light;
+    return uses_gpu() && gpu_->MeasureHdr(&light) &&
+           gpu_->FinishHdr(MakeHdrLook(light, exposure), out);
 }
 
 double SoftIsp::MeasureSharpness(const Source& source, const Rect& region) {

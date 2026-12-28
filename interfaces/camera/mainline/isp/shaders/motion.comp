@@ -11,6 +11,11 @@
 // differences of one shift.
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "common.glsl"
+// kExposure: from the reference of an HDR image to a frame of another exposure.
+// The reference is where the history is, as that is what it will be for the next
+// frame, and the other one where new frames are.
+layout(constant_id = 0) const int kMode = 0;
+const int kExposure = 1;
 layout(set = 2, binding = 2) uniform sampler2D mosaic;
 layout(set = 2, binding = 5) uniform sampler2D history;
 layout(set = 2, binding = 9) uniform sampler2D small_new;
@@ -31,16 +36,44 @@ shared vec2 found_cost;
 
 float bright(vec4 v) { return dot(v, vec4(0.25)); }
 
+// Without what only one of the exposures shows.
+float comparable(vec4 v) { return bright(min(v, kComparable * min(p.limit, 1.0))); }
+
+// A pixel of the small image of this frame, or its like.
+float new_small(ivec2 at) {
+    const ivec2 first = p.work.xy / kSmall, last = p.work.zw / kSmall - 1;
+    at = clamp(at, first, last);
+    if (kMode != kExposure) return texelFetch(small_new, at, 0).x;
+    const vec2 texel = 1.0 / vec2(textureSize(history, 0));
+    const vec2 corner = vec2(at * kSmall) + 1.0;
+    float sum = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        sum += comparable(textureLod(history, (corner + vec2(i & 1, i >> 1) * 2.0) * texel, 0.0));
+    }
+    return sum * 0.25;
+}
+
+float new_block(vec2 at) {
+    at = clamp(at, vec2(p.work.xy) + 1.0, vec2(p.work.zw) - 1.0);
+    return kMode == kExposure
+                   ? comparable(textureLod(history, at / vec2(textureSize(history, 0)), 0.0))
+                   : bright(textureLod(mosaic, at / vec2(textureSize(mosaic, 0)), 0.0));
+}
+
 // Of the previous frame, around the same place as sample `at` of the patch.
 float old_small(ivec2 at) {
-    return bright(texelFetch(small_history, clamp(at, p.old_work.xy / kSmall,
-                                                  p.old_work.zw / kSmall - 1), 0) * p.regain);
+    at = clamp(at, p.old_work.xy / kSmall, p.old_work.zw / kSmall - 1);
+    return kMode == kExposure ? texelFetch(small_new, at, 0).x
+                              : bright(texelFetch(small_history, at, 0) * p.regain);
 }
 
 float old_block(vec2 at) {
     const vec2 last = vec2(p.old_work.zw) - 1.0, first = vec2(p.old_work.xy) + 1.0;
-    return bright(textureLod(history, clamp(at, first, last) / vec2(textureSize(history, 0)), 0.0) *
-                  p.regain);
+    at = clamp(at, first, last);
+    return kMode == kExposure
+                   ? comparable(textureLod(mosaic, at / vec2(textureSize(mosaic, 0)), 0.0))
+                   : bright(textureLod(history, at / vec2(textureSize(history, 0)), 0.0) *
+                            p.regain);
 }
 
 // Adds up differences[shift].
@@ -59,8 +92,7 @@ void main() {
     const ivec2 offset = ivec2(self % kSide, self / kSide) - kSide / 2;
 
     // Every second pixel, shifted by multiples of 2: the same samples again.
-    const float mine =
-            texelFetch(small_new, clamp(center + offset * 2, small_first, small_last), 0).x;
+    const float mine = new_small(center + offset * 2);
     now[self] = mine;
     for (int i = self; i < kAround * kAround; i += kCount) {
         const ivec2 at = ivec2(i % kAround, i / kAround) - kSide / 2 - kReach;
@@ -122,9 +154,7 @@ void main() {
     memoryBarrierShared();
     barrier();
     const vec2 position = vec2(center * kSmall + offset * 3 + 1);
-    const float block = bright(textureLod(
-            mosaic, clamp(position, vec2(p.work.xy) + 1.0, vec2(p.work.zw) - 1.0) /
-                            vec2(textureSize(mosaic, 0)), 0.0));
+    const float block = new_block(position);
     for (int i = 0; i < 10; ++i) {
         const vec2 shift = i == 9 ? vec2(0.0) : vec2(found + ivec2(i % 3, i / 3) - 1);
         const float d = block - old_block(position + shift);
@@ -137,8 +167,11 @@ void main() {
     barrier();
     if (self != 0) return;
 
-    float sum = 0.0;
-    for (int i = 0; i < kCount; ++i) sum += now[i];
+    float sum = 0.0, square = 0.0;
+    for (int i = 0; i < kCount; ++i) {
+        sum += now[i];
+        square += now[i] * now[i];
+    }
     const float ratio = clamp(sum / max(found_cost.y, 1e-3), 0.5, 2.0);
     int best = 4;
     for (int i = 0; i < 9; ++i) {
@@ -152,5 +185,17 @@ void main() {
         const vec2 bend = max(low - 2.0 * costs[4].x + high, 1e-9);
         shift += clamp(0.5 * (low - high) / bend, -0.5, 0.5);
     }
-    imageStore(motion, tile, vec4(shift, log2(ratio), 0.0));
+    if (kMode != kExposure) {
+        imageStore(motion, tile, vec4(shift, log2(ratio), 0.0));
+        return;
+    }
+    // See level.comp for what these are for. The brightness tells nothing where one
+    // of them shows the most light it can, or the other one next to none.
+    const float mean = sum / float(kCount);
+    const bool lit = mean < 0.7 * kComparable * min(p.limit, 1.0) &&
+                     found_cost.y / float(kCount) > 12.0 * max(p.gain.x, max(p.gain.y, p.gain.z));
+    const float contrast = square / float(kCount) - mean * mean;
+    const float noise = dot(p.shot * mean + p.read, vec4(0.25)) / float(4 * kSmall * kSmall);
+    const bool detailed = contrast > 0.001 * mean * mean + 4.0 * noise;
+    imageStore(motion, tile, vec4(shift, lit ? log2(ratio) : 99.0, detailed ? 1.0 : 0.0));
 }

@@ -5,9 +5,13 @@
 
 #include <linux/videodev2.h>
 
+#include <memory>
+#include <vector>
+
 #include <gtest/gtest.h>
 #include <system/camera_metadata.h>
 
+#include "provider/MediaPipeline.h"
 #include "session/RequestSettings.h"
 
 namespace aidl::android::hardware::camera::mainline {
@@ -130,6 +134,38 @@ TEST(ParseSettingsTest, Regions) {
     // Without weight there is no region.
     settings.Set(ANDROID_CONTROL_AF_REGIONS, std::vector<int32_t>{0, 0, 0, 0, 0});
     ExpectRegion(ParseSettings(settings, *description).af_region, {});
+}
+
+TEST(ParseSettingsTest, HdrSceneMode) {
+    CameraCandidate candidate;
+    candidate.key = "/sys/devices/test";
+    FormatDescription format;
+    format.fourcc = V4L2_PIX_FMT_SGRBG10P;
+    format.sizes = {{4000, 3000, {{1, 30}}}};
+    candidate.formats = {format};
+    candidate.gpu_isp = true;
+    const auto without = CameraDescription::Create(candidate);
+    candidate.pipeline = std::make_shared<MediaPipeline>();
+    const auto with = CameraDescription::Create(candidate);
+    ASSERT_NE(without, nullptr);
+    ASSERT_NE(with, nullptr);
+
+    Metadata settings;
+    settings.SetU8(ANDROID_CONTROL_MODE, ANDROID_CONTROL_MODE_USE_SCENE_MODE);
+    settings.SetU8(ANDROID_CONTROL_SCENE_MODE, ANDROID_CONTROL_SCENE_MODE_HDR);
+    settings.SetU8(ANDROID_CONTROL_CAPTURE_INTENT, ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
+    EXPECT_TRUE(ParseSettings(settings, *with).hdr);
+    EXPECT_FALSE(ParseSettings(settings, *without).hdr);
+    // The scene mode only counts together with the control mode.
+    settings.SetU8(ANDROID_CONTROL_MODE, ANDROID_CONTROL_MODE_AUTO);
+    EXPECT_FALSE(ParseSettings(settings, *with).hdr);
+    settings.SetU8(ANDROID_CONTROL_MODE, ANDROID_CONTROL_MODE_USE_SCENE_MODE);
+    settings.SetU8(ANDROID_CONTROL_SCENE_MODE, ANDROID_CONTROL_SCENE_MODE_DISABLED);
+    EXPECT_FALSE(ParseSettings(settings, *with).hdr);
+    // And only for photos.
+    settings.SetU8(ANDROID_CONTROL_SCENE_MODE, ANDROID_CONTROL_SCENE_MODE_HDR);
+    settings.SetU8(ANDROID_CONTROL_CAPTURE_INTENT, ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW);
+    EXPECT_FALSE(ParseSettings(settings, *with).hdr);
 }
 
 TEST(ToCaptureCoordinatesTest, Scales) {

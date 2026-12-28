@@ -12,8 +12,12 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <iterator>
+#include <string>
+#include <vector>
 
 #include <android-base/logging.h>
+#include <android-base/stringprintf.h>
 
 #include "convert/FormatConverter.h"
 #include "device/CameraDescription.h"
@@ -34,6 +38,15 @@ constexpr int kMaxSkippedFrames = 4;
 // Frames older than requested to skip at most (frames queued before the flash
 // came on, plus its settling time).
 constexpr int kMaxStaleFrames = 30;
+
+// Exposures of an HDR image relative to the first one, that of any other image. Those
+// for the highlights come first: where they are needed, there is nothing in the first
+// one to tell what moved since. The sensor takes them at its usual frame rate, so the
+// longer ones are only longer as far as that allows for it.
+constexpr double kHdrExposures[] = {1.0 / 4, 1.0 / 16, 2.0, 4.0};
+// Frames to wait for them at most: the sensor needs two to change the exposure, and
+// some may get lost.
+constexpr int kMaxHdrFrames = 14;
 
 // Shortest time to wait for a frame; some devices take a while to deliver the
 // first one after streaming starts.
@@ -108,6 +121,7 @@ void CaptureStream::Configure(const CaptureMode& mode) {
     requested_interval_ = {};
     interval_ = {};
     last_settings_ = {};
+    hdr_started_ = false;
     raw_ = IsIspPixelFormat(mode.fourcc);
     view_ = {};
     image_region_ = {};
@@ -223,9 +237,7 @@ bool CaptureStream::Convert(const CapturedFrame& frame, I420Image* image) {
     if (!raw_) return ConvertToI420(*format_, frame, image);
     if (gpu_.valid()) isp_.UseGpu(gpu_.get());
     IspOptions options = view_;
-    options.gain = isp_3a_.gain_factor();
-    options.analogue_gain = isp_3a_.analogue_gain();
-    options.sensitivity = isp_3a_.sensitivity();
+    SetExposure(&options);
     if (focus_control_.has_lens() && !still_capture_) {
         const auto width = static_cast<float>(frame_size_.width);
         const auto height = static_cast<float>(frame_size_.height);
@@ -259,6 +271,85 @@ bool CaptureStream::Convert(const CapturedFrame& frame, I420Image* image) {
     return true;
 }
 
+void CaptureStream::SetExposure(IspOptions* options) const {
+    options->gain = isp_3a_.gain_factor();
+    options->analogue_gain = isp_3a_.analogue_gain();
+    options->sensitivity = isp_3a_.sensitivity();
+}
+
+void CaptureStream::StartHdr() {
+    hdr_started_ = raw_ && isp_3a_.can_bracket();
+    if (hdr_started_) {
+        isp_3a_.StopBracket();
+        isp_3a_.StartBracket({std::begin(kHdrExposures), std::end(kHdrExposures)});
+    }
+}
+
+Result<bool> CaptureStream::FinishHdr(I420Image* image) {
+    if (!hdr_started_) return false;
+    hdr_started_ = false;
+    const int64_t start = Now(CLOCK_MONOTONIC);
+    const double sensitivity = isp_3a_.sensitivity();
+    // Only as much as it takes to be useful.
+    const double exposure = std::pow(std::min(isp_3a_.held_back(), 2.0), 0.8);
+    if (!isp_.StartHdr()) {
+        isp_3a_.StopBracket();
+        return false;
+    }
+    const auto timeout = std::max(
+            kMinFrameTimeout, std::chrono::milliseconds(3 * interval_.ToNanoseconds() / 1'000'000));
+    std::vector<double> exposures(std::begin(kHdrExposures), std::end(kHdrExposures));
+    std::vector<double> missing = exposures;
+    // The first exposure of those that it waits for now, and whether one of them came.
+    int first = 0;
+    bool began = false;
+    int merged = 0;
+    std::string log;
+    for (int i = 0; i < kMaxHdrFrames; ++i) {
+        auto frame = device_->DequeueFrame(timeout);
+        if (!frame.ok()) {
+            isp_3a_.StopBracket();
+            return frame.error();
+        }
+        isp_3a_.BeginFrame(frame->timestamp_ns, Now(CLOCK_MONOTONIC));
+        const int bracket = isp_3a_.bracket();
+        bool ok = true;
+        if (!frame->error) {
+            // Those with the usual exposure have less noise together.
+            IspOptions options;
+            SetExposure(&options);
+            const double ratio = sensitivity / isp_3a_.sensitivity();
+            ok = isp_.MergeHdr(*format_, *frame, options, ratio);
+            merged += ok;
+            if (bracket >= 0) std::erase(missing, exposures[bracket]);
+            log += ::android::base::StringPrintf(" %+.1f", -std::log2(ratio));
+        }
+        if (auto queued = device_->QueueFrame(frame->index); !queued.ok()) {
+            if (queued.error().code().value() == ENODEV) return queued.error();
+            LOG(WARNING) << queued.error().message();
+        }
+        if (!ok) {
+            isp_3a_.StopBracket();
+            return false;
+        }
+        began |= bracket >= first;
+        const bool last = bracket == static_cast<int>(exposures.size()) - 1;
+        if (!last && !(began && bracket < 0)) continue;
+        // Frames can get lost, but not twice in a row.
+        if (missing.empty() || first > 0) break;
+        first = static_cast<int>(exposures.size());
+        began = false;
+        exposures.insert(exposures.end(), missing.begin(), missing.end());
+        isp_3a_.StartBracket(missing);
+    }
+    isp_3a_.StopBracket();
+    const bool done = merged > 0 && isp_.FinishHdr(exposure, image);
+    LOG(INFO) << device_->Info().name << ": HDR of 0" << log << " EV, " << exposure
+              << " times as bright, in " << (Now(CLOCK_MONOTONIC) - start) / 1'000'000 << " ms"
+              << (done ? "" : ": failed");
+    return done;
+}
+
 Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, RawFrame* raw) {
     if (raw != nullptr) {
         raw->size = {};
@@ -285,6 +376,16 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, 
                 isp_3a_.Hurry();
                 isp_3a_.Update(isp_.stats());
             }
+            if (auto queued = device_->QueueFrame(frame->index); !queued.ok()) {
+                if (queued.error().code().value() == ENODEV) return queued.error();
+                LOG(WARNING) << queued.error().message();
+            }
+            --attempt;
+            continue;
+        }
+
+        // One that is left from an HDR image.
+        if (raw_ && isp_3a_.bracket() >= 0 && stale++ < kMaxStaleFrames) {
             if (auto queued = device_->QueueFrame(frame->index); !queued.ok()) {
                 if (queued.error().code().value() == ENODEV) return queued.error();
                 LOG(WARNING) << queued.error().message();

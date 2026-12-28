@@ -18,7 +18,7 @@ cd "$(dirname "$0")"
     echo "#include <cstdint>"
     echo
     echo "namespace aidl::android::hardware::camera::mainline {"
-    for pass in Prepare Unpack Motion Level Temporal Spatial Develop Direct Scale; do
+    for pass in Prepare Unpack Motion Level Temporal Spatial Develop Direct Scale Merge Look; do
         file=$(echo "$pass" | tr '[:upper:]' '[:lower:]')
         echo
         echo "inline constexpr uint32_t k${pass}Shader[] = {"

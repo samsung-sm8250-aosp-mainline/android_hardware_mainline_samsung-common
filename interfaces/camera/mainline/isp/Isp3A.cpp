@@ -111,6 +111,8 @@ void Isp3A::Start(int32_t frame_height, int64_t frame_ns, int64_t now_ns) {
     readout_ns_ = static_cast<double>(frame_ns);
     gain_ = 0;
     settings_.clear();
+    StopBracket();
+    held_back_ = 1.0;
     flicker_.Reset();
     shown_ = {};
     if (sensor_ == nullptr) {
@@ -224,12 +226,27 @@ double Isp3A::MaxTotal() const {
     return lines * MaxGain() * kMaxDigitalGain;
 }
 
+void Isp3A::StartBracket(const std::vector<double>& multiples) {
+    if (!can_bracket() || settings_.empty()) return;
+    if (settings_.back().bracket < 0) bracket_base_ = settings_.back();
+    multiples_.insert(multiples_.end(), multiples.begin(), multiples.end());
+}
+
 void Isp3A::BeginFrame(int64_t timestamp_ns, int64_t now_ns) {
     last_timestamp_ns_ = timestamp_ns_;
     timestamp_ns_ = timestamp_ns > 0 ? timestamp_ns : now_ns;
     const double told = settings_.empty() ? 0.0 : settings_.back().total();
-    // Frames that are too long do not wait for more light.
-    if (std::abs(total_ - told) > 1e-6 * told || frame_scale() > max_frame_scale_ * 1.001) {
+    const bool bracketed = !settings_.empty() && settings_.back().bracket >= 0;
+    if (next_multiple_ < multiples_.size()) {
+        // When frames are late, several arrive at once. One of the exposures would get
+        // replaced by the next one before the sensor uses it.
+        const double pause = static_cast<double>(now_ns - settings_.back().time_ns);
+        if (!bracketed || pause > 0.7 * static_cast<double>(frame_ns_) * frame_scale()) {
+            ProgramBracket(static_cast<int>(next_multiple_++), now_ns);
+        }
+        // Frames that are too long do not wait for more light.
+    } else if (std::abs(total_ - told) > 1e-6 * told || bracketed ||
+               frame_scale() > max_frame_scale_ * 1.001) {
         Program(now_ns);
     }
     if (settings_.empty()) return;
@@ -300,22 +317,46 @@ void Isp3A::Program(int64_t now_ns) {
         setting.exposure = std::max(exposure_, 1);
         target /= setting.exposure;
     }
-    if (gain_range_) {
-        const double factor = std::clamp(target, 1.0, max_gain);
-        const int32_t step = std::max(gain_range_->step, 1);
-        // Digital gain makes up for the rest.
-        const int32_t steps =
-                static_cast<int32_t>((factor - 1.0) * gain_range_->minimum / step + 1e-6);
-        const int32_t gain = std::min(gain_range_->minimum + steps * step, gain_range_->maximum);
-        if (gain != gain_ && sensor_->SetControl(gain_id_, gain)) gain_ = gain;
-        setting.gain = std::max(static_cast<double>(gain_) / gain_range_->minimum, 1.0);
-        target /= setting.gain;
-    }
+    // Digital gain makes up for the rest.
+    setting.gain = SetGain(target, max_gain);
+    target /= setting.gain;
     // Without sensor controls digital gain may also go below 1.
     const double min_digital = exposure_range_ || gain_range_ ? 1.0 : 1.0 / kMaxDigitalGain;
     setting.digital = std::clamp(target, min_digital, kMaxDigitalGain);
     total_ = setting.total();
     settings_.push_back(setting);
+}
+
+void Isp3A::ProgramBracket(int index, int64_t now_ns) {
+    Setting setting = bracket_base_;
+    setting.time_ns = now_ns;
+    setting.bracket = index;
+    double target = setting.exposure * setting.gain * multiples_[index];
+    const int32_t minimum = std::max(exposure_range_->minimum, 1);
+    // The frames stay as long as they are.
+    const int32_t maximum = std::clamp(base_max_exposure_ + vblank_ - base_vblank_, minimum,
+                                       std::max(exposure_range_->maximum, minimum));
+    const auto exposure = static_cast<int32_t>(ChooseExposure(target, minimum, maximum));
+    if (exposure != exposure_ && sensor_->SetControl(V4L2_CID_EXPOSURE, exposure)) {
+        exposure_ = exposure;
+    }
+    setting.exposure = std::max(exposure_, 1);
+    target /= setting.exposure;
+    // More gain would not mean more light.
+    setting.gain = SetGain(target, bracket_base_.gain);
+    setting.digital = std::clamp(bracket_base_.total() / (setting.exposure * setting.gain), 1.0,
+                                 kMaxDigitalGain);
+    settings_.push_back(setting);
+}
+
+double Isp3A::SetGain(double factor, double max_gain) {
+    if (!gain_range_) return 1.0;
+    const int32_t step = std::max(gain_range_->step, 1);
+    const int32_t steps = static_cast<int32_t>(
+            (std::clamp(factor, 1.0, max_gain) - 1.0) * gain_range_->minimum / step + 1e-6);
+    const int32_t gain = std::min(gain_range_->minimum + steps * step, gain_range_->maximum);
+    if (gain != gain_ && sensor_->SetControl(gain_id_, gain)) gain_ = gain;
+    return std::max(static_cast<double>(gain_) / gain_range_->minimum, 1.0);
 }
 
 void Isp3A::Update(const IspStats& stats) {
@@ -366,8 +407,9 @@ void Isp3A::UpdateExposure(const IspStats& stats, double seconds) {
     }
     const double floor =
             spot_ ? 1.0 : std::clamp(kHighlightFloor * compensation_, kHighlightFloor, 1.0);
-    ratio = std::clamp(std::max(std::min(ratio, cap), ratio * floor), 1.0 / kMaxAeRatio,
-                       kMaxAeRatio);
+    const double held = std::max(std::min(ratio, cap), ratio * floor);
+    held_back_ = ratio / held;
+    ratio = std::clamp(held, 1.0 / kMaxAeRatio, kMaxAeRatio);
 
     double minimum = 1.0;
     if (exposure_range_) {

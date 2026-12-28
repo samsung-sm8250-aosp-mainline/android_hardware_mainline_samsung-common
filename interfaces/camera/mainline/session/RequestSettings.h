@@ -33,6 +33,8 @@ struct RequestSettings {
     uint8_t flash_mode = 0;
     uint8_t precapture_trigger = 0;
     bool still_capture = false;
+    // Scene mode HDR, which is only for such captures.
+    bool hdr = false;
 
     // Autofocus: ANDROID_CONTROL_AF_MODE, ANDROID_CONTROL_AF_TRIGGER.
     uint8_t af_mode = 0;

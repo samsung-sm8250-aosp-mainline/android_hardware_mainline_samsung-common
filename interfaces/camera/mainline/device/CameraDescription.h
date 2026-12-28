@@ -71,6 +71,10 @@ class CameraDescription {
     // Whether pictures of the largest size come fast, and with the settings
     // asked for, as ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE needs.
     bool has_burst() const;
+    // Whether still captures can be merged from several exposures.
+    bool has_hdr() const {
+        return candidate_.gpu_isp && candidate_.pipeline != nullptr && has_metering();
+    }
     float focal_length() const { return focal_length_; }
     float aperture() const { return aperture_; }
 

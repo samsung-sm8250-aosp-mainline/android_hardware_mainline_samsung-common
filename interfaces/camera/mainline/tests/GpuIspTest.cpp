@@ -269,5 +269,98 @@ TEST_F(GpuIspTest, Stills) {
     EXPECT_EQ(image.height(), kHeight);
 }
 
+// Merges five exposures of `scene`, linear light at a position for the frame with
+// that index; 1 is where the reference clips.
+class GpuIspHdrTest : public GpuIspTest {
+  protected:
+    static constexpr double kExposures[] = {1.0 / 4, 1.0 / 16, 2.0, 4.0};
+
+    void Take(const std::function<double(int, int, int)>& scene, I420Image* plain,
+              I420Image* merged) {
+        std::mt19937 random(7);
+        std::normal_distribution<double> noise(0.0, 1.0);
+        int index = 0;
+        const auto fill = [&](double exposure) {
+            FillWith(V4L2_PIX_FMT_SRGGB10P, [&](int x, int y) {
+                return 64 + std::min(scene(x, y, index) * exposure, 4.0) * (1023 - 64) +
+                       noise(random);
+            });
+            ++index;
+        };
+        fill(1.0);
+        ASSERT_TRUE(gpu_.Process(format_, frame_, {}, plain, {.still_gain = 1.0}));
+        ASSERT_TRUE(gpu_.uses_gpu());
+        ASSERT_TRUE(gpu_.StartHdr());
+        for (const double exposure : kExposures) {
+            fill(exposure);
+            ASSERT_TRUE(gpu_.MergeHdr(format_, frame_, {}, 1.0 / exposure));
+        }
+        ASSERT_TRUE(gpu_.FinishHdr(1.0, merged));
+        ASSERT_EQ(merged->width(), kWidth);
+        ASSERT_EQ(merged->height(), kHeight);
+    }
+
+    static double Mean(const I420Image& image, int x, int y, int size = 12) {
+        double sum = 0.0;
+        for (int v = y; v < y + size; ++v) {
+            for (int u = x; u < x + size; ++u) sum += image.y()[v * image.y_stride() + u];
+        }
+        return sum / (size * size);
+    }
+};
+
+TEST_F(GpuIspHdrTest, ShowsWhatWasTooBright) {
+    // Bars of up to six times what the reference can show, next to a dark wall.
+    I420Image plain, merged;
+    Take([](int x, int, int) { return x < 320 ? 0.08 : 1.5 + (x - 320) / 80 * 1.5; }, &plain,
+         &merged);
+    if (HasFatalFailure() || IsSkipped()) return;
+    double last = 0.0;
+    for (int bar = 0; bar < 4; ++bar) {
+        const int x = 320 + bar * 80 + 34;
+        EXPECT_GE(Mean(plain, x, 180), 234.0);
+        const double level = Mean(merged, x, 180);
+        EXPECT_GT(level, last + 3.0) << bar;
+        last = level;
+    }
+    EXPECT_LE(last, 235.0);
+    // The wall gets a little brighter at most.
+    EXPECT_GE(Mean(merged, 150, 180), Mean(plain, 150, 180) - 1.0);
+    EXPECT_LE(Mean(merged, 150, 180), Mean(plain, 150, 180) + 25.0);
+}
+
+TEST_F(GpuIspHdrTest, KeepsOrdinaryScenes) {
+    I420Image plain, merged;
+    Take([](int x, int y, int) { return 0.05 + 0.6 * x / kWidth * (y + 100) / kHeight; }, &plain,
+         &merged);
+    if (HasFatalFailure() || IsSkipped()) return;
+    for (int y = 20; y < kHeight - 32; y += 60) {
+        for (int x = 20; x < kWidth - 32; x += 60) {
+            EXPECT_NEAR(Mean(merged, x, y), Mean(plain, x, y), 3.0) << x << ", " << y;
+        }
+    }
+}
+
+TEST_F(GpuIspHdrTest, NoGhosts) {
+    // A bright square that jumps from frame to frame: only where the reference has it.
+    I420Image plain, merged;
+    Take(
+            [](int x, int y, int index) {
+                const int left = 60 + index * 110;
+                return x >= left && x < left + 70 && y >= 140 && y < 210 ? 0.6 : 0.1;
+            },
+            &plain, &merged);
+    if (HasFatalFailure() || IsSkipped()) return;
+    for (int index = 0; index < 5; ++index) {
+        const int x = 60 + index * 110 + 29;
+        EXPECT_NEAR(Mean(merged, x, 169), Mean(plain, x, 169), 4.0) << index;
+    }
+}
+
+TEST_F(GpuIspHdrTest, NeedsAReference) {
+    EXPECT_FALSE(gpu_.StartHdr());
+    EXPECT_FALSE(cpu_.StartHdr());
+}
+
 }  // namespace
 }  // namespace aidl::android::hardware::camera::mainline

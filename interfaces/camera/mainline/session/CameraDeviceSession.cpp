@@ -502,8 +502,9 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
         *spot = ToCaptureFraction(*spot, description_->active_array(), capture_.size());
     }
     FlashControl::Plan flash;
+    bool hdr = false;
     I420Image& frame = frames_[frame_];
-    const ::android::base::Result<int64_t> captured = [&]() -> ::android::base::Result<int64_t> {
+    ::android::base::Result<int64_t> captured = [&]() -> ::android::base::Result<int64_t> {
         if (auto prepared = capture_.Prepare(parsed); !prepared.ok()) {
             LightFlash(false);
             flash_control_.Unlit();
@@ -538,12 +539,34 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
             scale = std::max(scale, SufficientScale(output.stream.format, output.stream.size, view));
         }
         capture_.SetView(view, scale);
+        // The flash is for one frame, and raw ones can not be merged.
+        hdr = parsed.hdr && (!flash.lit || flash.keep_lit) && !want_raw && !parsed.black;
+        if (hdr) capture_.StartHdr();
         return capture_.Capture(&frame, flash.not_before_ns, want_raw ? &raw_frame_ : nullptr);
     }();
     if (!captured.ok() || (flash.lit && !flash.keep_lit)) {
         // Fired for this frame only.
         LightFlash(false);
         flash_control_.Unlit();
+    }
+    const int64_t timestamp = captured.ok() ? *captured : 0;
+    if (captured.ok()) {
+        if (flash_control_.WantsBrightness(parsed)) flash_control_.SetBrightness(MeanLuma(frame));
+
+        NotifyMsg shutter;
+        shutter.set<NotifyMsg::Tag::shutter>(ShutterMsg{.frameNumber = request.frame_number,
+                                                        .timestamp = timestamp,
+                                                        .readoutTimestamp = timestamp});
+        Notify({shutter});
+
+        if (hdr) {
+            // Without the other frames there still is the first one.
+            const auto merged = capture_.FinishHdr(&frame);
+            if (!merged.ok()) {
+                LOG(ERROR) << name_ << ": HDR: " << merged.error().message();
+                if (merged.error().code().value() == ENODEV) captured = merged.error();
+            }
+        }
     }
     if (!captured.ok()) {
         FinishDelivery();
@@ -560,15 +583,6 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
         Fail(request, ErrorCode::ERROR_REQUEST);
         return;
     }
-    const int64_t timestamp = *captured;
-    if (flash_control_.WantsBrightness(parsed)) flash_control_.SetBrightness(MeanLuma(frame));
-
-    NotifyMsg shutter;
-    shutter.set<NotifyMsg::Tag::shutter>(ShutterMsg{.frameNumber = request.frame_number,
-                                                    .timestamp = timestamp,
-                                                    .readoutTimestamp = timestamp});
-    Notify({shutter});
-
     // Camera privacy: every output of the request is black.
     if (parsed.black) {
         FillBlack(&frame);
