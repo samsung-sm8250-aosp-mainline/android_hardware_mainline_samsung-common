@@ -22,6 +22,10 @@ cc_defaults {
         "-Wthread-safety",
     ],
     local_include_dirs: ["."],
+    header_libs: [
+        "hwvulkan_headers",
+        "vulkan_headers",
+    ],
     defaults: ["android.hardware.graphics.common-ndk_static"],
     shared_libs: [
         "libbase",
@@ -36,6 +40,7 @@ cc_defaults {
         "libsync",
         "libui",
         "libutils",
+        "libvndksupport",
         "libyuv",
     ],
     // The interface libraries are linked statically: the service does not
@@ -68,6 +73,8 @@ cc_library_static {
         "flash/Flash.cpp",
         "flash/FlashLed.cpp",
         "isp/BayerFormat.cpp",
+        "isp/GpuClock.cpp",
+        "isp/GpuIsp.cpp",
         "isp/Isp3A.cpp",
         "isp/SoftIsp.cpp",
         "jpeg/JpegEncoder.cpp",
@@ -122,6 +129,8 @@ cc_test {
         "tests/FlashTest.cpp",
         "tests/FocusControlTest.cpp",
         "tests/FormatConverterTest.cpp",
+        "tests/GpuClockTest.cpp",
+        "tests/GpuIspTest.cpp",
         "tests/IspTest.cpp",
         "tests/JpegTest.cpp",
         "tests/MediaPipelineTest.cpp",

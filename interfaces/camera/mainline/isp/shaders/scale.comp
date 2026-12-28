@@ -1,0 +1,74 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Developed RGB to I420 (BT.601, video range) of any size. Each invocation
+// makes 8x2 pixels, i.e. whole words of every plane.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "common.glsl"
+layout(binding = 4) uniform sampler2D developed;
+layout(std430, set = 1, binding = 0) writeonly buffer Out { uint words[]; };
+
+// kScale* in GpuIsp.cpp: a variant for each keeps the shaders small, which
+// matters a lot for their speed.
+layout(constant_id = 0) const int kMode = 0;
+const int kCopy = 0, kReduce = 1;
+
+vec2 texel;  // size of a pixel in texture coordinates
+vec2 last;   // centre of the last pixel of the region
+
+mediump vec3 at(vec2 position) {
+    return textureLod(developed, clamp(position, vec2(0.5), last) * texel, 0.0).rgb;
+}
+
+// Reading the image is what takes the time here, so with few reads.
+mediump vec3 pixel(ivec2 to, vec2 step) {
+    if (kMode == kCopy) return texelFetch(developed, min(to, p.size - 1), 0).rgb;
+    const vec2 position = (vec2(to) + 0.5) * step;
+    if (kMode == kReduce) return (at(position - 0.25 * step) + at(position + 0.25 * step)) * 0.5;
+    // Enlarge: the middle of a Catmull-Rom filter, sharper than bilinear.
+    const vec2 center = floor(position - 0.5) + 0.5;
+    const vec2 f = position - center;
+    const vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    return at(center + w2 / (w1 + w2));
+}
+
+void main() {
+    const ivec2 group = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 to = group * ivec2(8, 2);
+    if (to.x >= p.out_size.x || to.y >= p.out_size.y) return;
+    const vec2 step = vec2(p.size) / vec2(p.out_size);
+    texel = 1.0 / vec2(textureSize(developed, 0));
+    last = vec2(p.size) - 0.5;
+    const int row = to.y * p.y_stride + to.x;
+    uint u = 0u, v = 0u;
+    uint top[2] = uint[2](0u, 0u), bottom[2] = uint[2](0u, 0u);
+    [[dont_unroll]] for (int half_word = 0; half_word < 4; ++half_word) {
+        const int shift = 8 * half_word;
+        const ivec2 block = to + ivec2(half_word * 2, 0);
+        const mediump vec3 a = pixel(block, step);
+        const mediump vec3 b = pixel(block + ivec2(1, 0), step);
+        const mediump vec3 c = pixel(block + ivec2(0, 1), step);
+        const mediump vec3 d = pixel(block + ivec2(1, 1), step);
+        const mediump vec3 weights = vec3(65.481, 128.553, 24.966);
+        const uvec4 luma = uvec4(vec4(dot(a, weights), dot(b, weights), dot(c, weights),
+                                      dot(d, weights)) + 16.5);
+        top[half_word >> 1] |= (luma.x | luma.y << 8) << (16 * (half_word & 1));
+        bottom[half_word >> 1] |= (luma.z | luma.w << 8) << (16 * (half_word & 1));
+        const mediump vec3 mean = (a + b + c + d) * 0.25;
+        const mediump vec2 chroma = vec2(dot(mean, vec3(-37.797, -74.203, 112.0)),
+                                         dot(mean, vec3(112.0, -93.786, -18.214)));
+        const uvec2 value = uvec2(clamp(128.0 + p.saturation * chroma, 16.0, 240.0) + 0.5);
+        u |= value.x << shift;
+        v |= value.y << shift;
+    }
+    words[row / 4] = top[0];
+    words[row / 4 + 1] = top[1];
+    words[(row + p.y_stride) / 4] = bottom[0];
+    words[(row + p.y_stride) / 4 + 1] = bottom[1];
+    words[(p.u_offset + group.y * p.uv_stride) / 4 + group.x] = u;
+    words[(p.v_offset + group.y * p.uv_stride) / 4 + group.x] = v;
+}

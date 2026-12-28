@@ -47,6 +47,9 @@ struct CameraCandidate {
     // See Properties::prefer_rgb / advertise_rgb.
     bool prefer_rgb = false;
     bool advertise_rgb = false;
+    // See Properties::gpu_isp.
+    bool gpu_isp = false;
+    std::string gpu_devfreq;
     // For a sensor behind a media controller: the pipeline to set up before
     // capturing from `info`. Null for plain capture nodes.
     std::shared_ptr<const MediaPipeline> pipeline;

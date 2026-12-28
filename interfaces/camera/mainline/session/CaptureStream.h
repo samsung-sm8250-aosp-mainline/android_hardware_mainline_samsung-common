@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <future>
 #include <memory>
 #include <optional>
 
@@ -13,6 +14,7 @@
 
 #include "convert/Image.h"
 #include "device/StreamPlanner.h"
+#include "isp/GpuClock.h"
 #include "isp/Isp3A.h"
 #include "isp/SoftIsp.h"
 #include "session/DeviceControls.h"
@@ -60,10 +62,15 @@ class CaptureStream {
     // (e.g. the frame interval has to change).
     ::android::base::Result<void> Prepare(const RequestSettings& settings);
 
+    // Processes raw Bayer frames on the GPU, if there is a suitable one. It is
+    // opened in the background, which takes about as long as starting to stream.
+    // `devfreq`: see GpuClock.
+    void UseGpu(const std::string& devfreq);
+
     // For raw Bayer capture modes, what the next frames are needed for:
-    // `region` of the frame (see size()), and whether half the resolution is
-    // enough. The rest may be left out, which saves a lot of time.
-    void SetView(const Rect& region, bool half);
+    // `region` of the frame (see size()), and the resolution that is enough,
+    // relative to the frame. The rest may be left out, which saves a lot of time.
+    void SetView(const Rect& region, double scale);
 
     // Waits for the next usable frame and converts it into `image`. Returns
     // its CLOCK_BOOTTIME timestamp. Frames the driver flags as corrupt or
@@ -82,6 +89,7 @@ class CaptureStream {
 
     void Stop();
 
+    const CaptureMode& mode() const { return mode_; }
     // Size of the captured frames.
     Size size() const { return frame_size_; }
     uint8_t af_state() const { return focus_control_.af_state(); }
@@ -95,12 +103,15 @@ class CaptureStream {
     FocusControl focus_control_;
     // For raw Bayer capture modes.
     SoftIsp isp_;
+    // Until it is handed to isp_.
+    std::future<std::unique_ptr<GpuIsp>> gpu_;
+    std::optional<GpuClock> gpu_clock_;
     Isp3A isp_3a_;
     bool raw_ = false;
     IspOptions view_;
-    // The part of the frame in the last image, and its resolution there.
+    // The part of the frame in the last image, and the size of that.
     Rect image_region_;
-    int image_scale_ = 1;
+    Size image_size_;
     std::array<float, 4> metering_region_ = {0.0f, 0.0f, 0.0f, 0.0f};
     bool ae_locked_ = false;
     bool still_capture_ = false;

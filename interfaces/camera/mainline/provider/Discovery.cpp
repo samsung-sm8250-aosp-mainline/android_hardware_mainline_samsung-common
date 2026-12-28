@@ -337,6 +337,8 @@ std::vector<CameraCandidate> ProbeMediaDevice(const Properties& properties, Medi
         candidate.prefer_rgb = candidate.properties.prefer_rgb.value_or(properties.prefer_rgb);
         candidate.advertise_rgb =
                 candidate.properties.advertise_rgb.value_or(properties.advertise_rgb);
+        candidate.gpu_isp = properties.gpu_isp;
+        candidate.gpu_devfreq = properties.gpu_devfreq;
 
         LOG(INFO) << what << ": camera " << candidate.key << ", "
                   << (candidate.internal ? "internal" : "external") << " ("

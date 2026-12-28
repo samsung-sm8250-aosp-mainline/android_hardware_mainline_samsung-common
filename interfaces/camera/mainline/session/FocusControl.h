@@ -56,6 +56,8 @@ class FocusControl {
 
     uint8_t af_state() const { return af_state_; }
     uint8_t lens_state() const { return lens_state_; }
+    // False: there is nothing to focus.
+    bool has_lens() const { return lens_ != nullptr; }
 
     // Normalized gradient energy in the central 50% of the Y plane.
     static double MeasureSharpness(const I420Image& image);

@@ -21,7 +21,7 @@ Verification status, known issues and what is left: `TODO.md`.
 | JPEG outputs with EXIF and thumbnail      | done |
 | Sensors behind a media controller pipeline (Qualcomm CAMSS, vimc, ...) delivering processed images | done |
 | Flash and torch (LED class devices, V4L2 flash sub-devices) | done, strobe when the driver has one |
-| Raw Bayer sensors (software ISP)          | done, basic (CPU) |
+| Raw Bayer sensors (software ISP)          | done, basic (CPU, optionally GPU) |
 
 ## Packaging
 
@@ -325,6 +325,28 @@ AE and AWB locks freeze them. Capture modes are picked as for other cameras,
 so preview usually runs from a binned mode; full resolution still captures
 take correspondingly longer.
 
+### On the GPU
+
+With the `gpu_isp` property, frames are processed by Vulkan compute shaders
+instead (`isp/shaders/`). This is what makes 60 fps possible: the image has to
+be ready within 16 ms, and scaling costs nothing extra.
+
+* The Vulkan driver of the device (`vulkan.<ro.hardware.vulkan>.so`) is loaded
+  directly, as `libvulkan.so` is not available to a vendor APEX. It has to be
+  able to import dma-bufs, and the capture driver to export them. If anything
+  is missing or fails, the CPU takes over.
+* Still captures, and packing formats the shaders do not know, remain on the
+  CPU, as do the statistics. The result is the same within rounding, except
+  that scaling is done in the same step.
+* A mode may be enlarged by up to 25% per side for an output that no mode is
+  large and fast enough for, e.g. 3264x1836 at 60 fps to 3840x2160.
+* The GPU slows down whenever it waits for a frame, and then misses the next
+  one. `gpu_devfreq` keeps it at its highest clock while the camera streams.
+* The service needs access to the GPU (`gpu_device`), and to `min_freq` for
+  `gpu_devfreq`.
+
+After changing a shader run `isp/shaders/generate.sh`, which needs `glslc`.
+
 ## Flash and torch
 
 A camera's flash is one or more LEDs switched together (e.g. the two LEDs of
@@ -379,6 +401,8 @@ per-device keys when the device is discovered.
 | `prefer_rgb`           | bool | `false` | Write RGBA 8888 instead of YUV into `PRIVATE` streams that do not feed a video encoder, for GPU consumers that handle YUV buffers badly. |
 | `advertise_rgb`        | bool | `false` | Also offer RGBA 8888 output streams. Not a format camera apps expect; some CTS tests fail with it. |
 | `software_isp`         | bool | `true`  | Use raw Bayer only cameras through the software ISP; `false` skips them. |
+| `gpu_isp`              | bool | `false` | Run the software ISP on the GPU, see [below](#on-the-gpu). |
+| `gpu_devfreq`          | string | empty | Directory of the GPU in `/sys/class/devfreq`. With `gpu_isp`, the GPU stays at its highest clock while a raw Bayer sensor streams; the service has to be able to write its `min_freq`. |
 | `mbus_jpeg`            | bool | `true`  | Offer the JPEG media bus code of media controller sensors as a capture format; `false` when it is a still capture that cannot stream. |
 | `log.verbose`          | bool | `false` | VERBOSE instead of DEBUG logging. |
 

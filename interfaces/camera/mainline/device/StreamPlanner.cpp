@@ -24,15 +24,14 @@ constexpr Size kStandardSizes[] = {
         {3840, 2160}, {1920, 1080}, {1440, 1080}, {1280, 720}, {640, 480}, {320, 240}, {176, 144},
 };
 
-// Frame rate up to which a higher one is preferred over a smaller size.
-constexpr int64_t kPreferredFrameDurationNs = 1'000'000'000LL / 30;
-
-// Advertised frame rate caps: the software ISP runs on the CPU, so sensor
-// high-speed modes (120/240 fps) are not offered as normal preview/video.
+// Advertised frame rate caps: sensor high-speed modes (120/240 fps) are not
+// offered as normal preview/video, and the software ISP is not fast enough for
+// large sizes at more than 30 fps unless it runs on the GPU.
 constexpr int32_t kMaxFrameRate = 60;
 constexpr int64_t kMinFrameDurationNs = 1'000'000'000LL / kMaxFrameRate;
 constexpr int64_t kMinLargeFrameDurationNs = 1'000'000'000LL / 30;
 constexpr int64_t kLargeArea = 1920LL * 1080;
+constexpr int64_t kLargeAreaGpu = 3840LL * 2160;
 
 // Frame rates are rounded to whole numbers; allow a little slack for
 // intervals like 1001/30000.
@@ -58,7 +57,8 @@ int64_t CaptureMode::MinFrameDurationNs() const {
     return intervals.empty() ? 0 : intervals.front().ToNanoseconds();
 }
 
-StreamPlanner::StreamPlanner(const std::vector<FormatDescription>& formats) {
+StreamPlanner::StreamPlanner(const std::vector<FormatDescription>& formats, bool gpu)
+    : gpu_(gpu) {
     for (const auto& format : formats) {
         // Processed formats, and raw ones through the software ISP.
         if (!IsProcessedPixelFormat(format.fourcc) && !IsIspPixelFormat(format.fourcc)) continue;
@@ -99,11 +99,14 @@ StreamPlanner::StreamPlanner(const std::vector<FormatDescription>& formats) {
         if (IsOutputSize(size)) continue;
         int64_t best = std::numeric_limits<int64_t>::max();
         for (const auto& mode : modes_) {
-            if (mode.size.Contains(size)) best = std::min(best, mode.MinFrameDurationNs());
+            if (mode.size.Contains(size) || Enlarges(mode, size)) {
+                best = std::min(best, mode.MinFrameDurationNs());
+            }
         }
         if (best == std::numeric_limits<int64_t>::max() || best <= 0) continue;
-        const int64_t floor =
-                size.Area() > kLargeArea ? kMinLargeFrameDurationNs : kMinFrameDurationNs;
+        const int64_t floor = size.Area() > (gpu_ ? kLargeAreaGpu : kLargeArea)
+                                      ? kMinLargeFrameDurationNs
+                                      : kMinFrameDurationNs;
         output_sizes_.push_back({size, std::max(best, floor)});
     }
     std::sort(output_sizes_.begin(), output_sizes_.end(),
@@ -151,7 +154,14 @@ std::optional<CaptureMode> StreamPlanner::PlanRaw(const std::vector<Size>& outpu
     return std::nullopt;
 }
 
-std::optional<CaptureMode> StreamPlanner::Plan(const std::vector<Size>& outputs) const {
+bool StreamPlanner::Enlarges(const CaptureMode& mode, const Size& size) const {
+    return gpu_ && IsIspPixelFormat(mode.fourcc) && !mode.size.Contains(size) &&
+           mode.size.width * kMaxEnlargement >= size.width &&
+           mode.size.height * kMaxEnlargement >= size.height;
+}
+
+std::optional<CaptureMode> StreamPlanner::Plan(const std::vector<Size>& outputs,
+                                               int32_t fps) const {
     Size needed;
     for (const auto& output : outputs) {
         needed.width = std::max(needed.width, output.width);
@@ -159,15 +169,22 @@ std::optional<CaptureMode> StreamPlanner::Plan(const std::vector<Size>& outputs)
     }
 
     // Lower is better.
-    auto score = [](const CaptureMode& mode) {
-        const int64_t duration = std::max(mode.MinFrameDurationNs(), kPreferredFrameDurationNs);
-        return std::make_tuple(duration, mode.size.Area(), IsIspPixelFormat(mode.fourcc),
-                               IsCompressedPixelFormat(mode.fourcc), mode.emulated, mode.fourcc);
+    const int64_t preferred = 1'000'000'000LL / std::max(fps, kDefaultFrameRate);
+    auto score = [&](const CaptureMode& mode) {
+        // Rates like 59.9 fps are as good.
+        const int64_t shortest = mode.MinFrameDurationNs();
+        const int64_t duration = shortest <= preferred + preferred / 50 ? preferred : shortest;
+        return std::make_tuple(duration, !mode.size.Contains(needed), mode.size.Area(),
+                               IsIspPixelFormat(mode.fourcc), IsCompressedPixelFormat(mode.fourcc),
+                               mode.emulated, mode.fourcc);
     };
 
     const CaptureMode* best = nullptr;
     for (const auto& mode : modes_) {
-        if (!mode.size.Contains(needed)) continue;
+        if (!mode.size.Contains(needed) &&
+            !(fps > kDefaultFrameRate && Enlarges(mode, needed))) {
+            continue;
+        }
         if (best == nullptr || score(mode) < score(*best)) best = &mode;
     }
     if (best == nullptr) return std::nullopt;

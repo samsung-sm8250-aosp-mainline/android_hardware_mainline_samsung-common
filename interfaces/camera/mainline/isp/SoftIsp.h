@@ -13,6 +13,7 @@
 
 #include "convert/Image.h"
 #include "isp/BayerFormat.h"
+#include "isp/GpuIsp.h"
 #include "utils/WorkerPool.h"
 #include "v4l2/VideoDevice.h"
 
@@ -55,6 +56,11 @@ struct IspOptions {
     // Bin each 2x2 Bayer block to one pixel instead of interpolating: a
     // quarter of the pixels, for outputs that are scaled down anyway.
     bool half = false;
+    // Size of the output relative to `region`. Only the GPU can scale; the CPU
+    // delivers all pixels, or a quarter with `half`.
+    double scale = 1.0;
+    // Total gain of the frame, i.e. how noisy it is.
+    double gain = 1.0;
     // The part of the frame to process; all of it when empty. It is widened to
     // whole Bayer blocks, see SoftIsp::region(). Always whole in the statistics
     // of colour, while AE meters what is visible.
@@ -83,6 +89,14 @@ class SoftIsp {
     explicit SoftIsp(std::optional<int> black_level = std::nullopt,
                      std::optional<std::array<double, 9>> ccm = std::nullopt)
         : black_level_(black_level), ccm_(ccm) {}
+
+    // Makes the images on `gpu` when possible, except for stills.
+    void UseGpu(std::unique_ptr<GpuIsp> gpu) { gpu_ = std::move(gpu); }
+    bool uses_gpu() const { return gpu_ != nullptr && !gpu_failed_; }
+    // To be called before the buffers of the frames seen so far are freed.
+    void ReleaseBuffers() {
+        if (gpu_ != nullptr) gpu_->ReleaseBuffers();
+    }
 
     // Processes one frame of `format` (a Bayer format, see IsIspPixelFormat())
     // into `out`, and gathers its statistics. False if the frame is unusable.
@@ -120,6 +134,8 @@ class SoftIsp {
     };
 
     void GatherStats(const Source& source, const IspOptions& options);
+    bool SubmitToGpu(const Source& source, const CapturedFrame::Plane& plane,
+                     const IspParams& params, const IspOptions& options, bool half);
     template <typename T>
     void ProcessFull(const Source& source, const std::array<std::vector<T>, 4>& luts,
                      const std::array<int32_t, 9>* ccm, bool still, I420Image* out);
@@ -131,6 +147,9 @@ class SoftIsp {
     Rect region_;
     // Started with the first frame.
     std::unique_ptr<WorkerPool> pool_;
+    // Stays after a failure, as images may refer to its memory.
+    std::unique_ptr<GpuIsp> gpu_;
+    bool gpu_failed_ = false;
 };
 
 // Demosaics an 8 bit Bayer mosaic of even width and height (at least 2x2)

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "convert/Image.h"
+#include "utils/WorkerPool.h"
 #include "v4l2/VideoDevice.h"
 
 namespace aidl::android::hardware::camera::mainline {
@@ -20,11 +21,13 @@ bool ConvertToI420(const CaptureFormat& format, const CapturedFrame& frame, I420
 Rect CenterCropToAspect(const Rect& region, Size output);
 
 // Crops `crop` out of `source` and scales it to `output`. `scratch` is used
-// for intermediate images. Return false for a layout they can not write.
+// for intermediate images, and `pool`, if any, to work on several cores. Return
+// false for a layout they can not write.
 bool ScaleToYuv(const I420Image& source, const Rect& crop, Size output,
-                const YuvDestination& destination, I420Image* scratch);
+                const YuvDestination& destination, I420Image* scratch, WorkerPool* pool = nullptr);
 bool ScaleToRgba(const I420Image& source, const Rect& crop, Size output,
-                 const RgbaDestination& destination, I420Image* scratch);
+                 const RgbaDestination& destination, I420Image* scratch,
+                 WorkerPool* pool = nullptr);
 // `destination` must already have the output size.
 void ScaleToI420(const I420Image& source, const Rect& crop, I420Image* destination);
 

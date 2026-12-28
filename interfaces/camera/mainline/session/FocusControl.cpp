@@ -477,25 +477,27 @@ double FocusControl::MeasureSharpnessWindow(const I420Image& image, float fx0, f
     const int x1 = std::clamp(static_cast<int>(fx1 * width), x0 + 2, width - 2);
     const int y0 = std::clamp(static_cast<int>(fy0 * height), 0, height - 3);
     const int y1 = std::clamp(static_cast<int>(fy1 * height), y0 + 2, height - 2);
-    const int step = width >= 640 ? 4 : 2;
+    // About as many samples for every size.
+    const int step = width > 2048 ? 8 : width >= 640 ? 4 : 2;
 
-    double grad_sum = 0.0;
-    double luma_sum = 0.0;
+    uint64_t grad_sum = 0;
+    uint64_t luma_sum = 0;
     uint64_t count = 0;
     for (int row = y0; row + 2 <= y1 && row + 2 < height; row += step) {
         const uint8_t* cur = y + static_cast<size_t>(row) * stride;
         const uint8_t* down = y + static_cast<size_t>(row + 2) * stride;
         for (int col = x0; col + 2 <= x1 && col + 2 < width; col += step) {
-            const double dx = static_cast<double>(cur[col + 2]) - cur[col];
-            const double dy = static_cast<double>(down[col]) - cur[col];
-            grad_sum += dx * dx + dy * dy;
+            const int dx = cur[col + 2] - cur[col];
+            const int dy = down[col] - cur[col];
+            grad_sum += static_cast<uint32_t>(dx * dx + dy * dy);
             luma_sum += cur[col];
             ++count;
         }
     }
     if (count == 0) return 0.0;
-    const double mean = luma_sum / static_cast<double>(count);
-    return (grad_sum / static_cast<double>(count)) / std::max(mean * mean, 16.0);
+    const double samples = static_cast<double>(count);
+    const double mean = static_cast<double>(luma_sum) / samples;
+    return static_cast<double>(grad_sum) / samples / std::max(mean * mean, 16.0);
 }
 
 }  // namespace aidl::android::hardware::camera::mainline

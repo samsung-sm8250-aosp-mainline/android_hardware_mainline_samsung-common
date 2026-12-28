@@ -227,6 +227,36 @@ TEST_F(ScaleTest, ToRgba) {
     EXPECT_GT(rgba[0], rgba[2]);
 }
 
+TEST_F(ScaleTest, OnSeveralCores) {
+    // Sizes that do not divide evenly, and rows with padding.
+    constexpr Size kSize = {334, 778};
+    constexpr int kStride = 352;
+    I420Image image;
+    image.Resize(kSize.width, kSize.height);
+    for (int i = 0; i < kSize.width * kSize.height * 3 / 2; ++i) {
+        image.y()[i] = static_cast<uint8_t>(i * 7 + i / 251);
+    }
+    WorkerPool pool(4);
+    const Rect all = {0, 0, kSize.width, kSize.height};
+    for (const Size out : {kSize, Size{200, 602}, Size{120, 90}}) {
+        std::vector<uint8_t> one(kStride * out.height * 2);
+        std::vector<uint8_t> many(one.size());
+        const auto yuv = [&](std::vector<uint8_t>& memory) -> YuvDestination {
+            uint8_t* const chroma = memory.data() + kStride * out.height;
+            return {memory.data(), chroma, chroma + 1, kStride, kStride, 2};
+        };
+        ASSERT_TRUE(ScaleToYuv(image, all, out, yuv(one), &scratch_));
+        ASSERT_TRUE(ScaleToYuv(image, all, out, yuv(many), &scratch_, &pool));
+        EXPECT_EQ(one, many);
+
+        one.assign(kStride * 4 * out.height, 0);
+        many = one;
+        ASSERT_TRUE(ScaleToRgba(image, all, out, {one.data(), kStride * 4}, &scratch_));
+        ASSERT_TRUE(ScaleToRgba(image, all, out, {many.data(), kStride * 4}, &scratch_, &pool));
+        EXPECT_EQ(one, many);
+    }
+}
+
 TEST_F(ScaleTest, Black) {
     FillBlack(&source_);
     EXPECT_TRUE(source_.full_range);

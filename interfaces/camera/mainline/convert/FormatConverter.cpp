@@ -10,6 +10,8 @@
 #include <linux/videodev2.h>
 
 #include <algorithm>
+#include <atomic>
+#include <functional>
 
 #include <android-base/logging.h>
 #include <libyuv/convert.h>
@@ -258,10 +260,29 @@ void ScaleToI420(const I420Image& source, const Rect& crop, I420Image* destinati
                       destination->height(), libyuv::kFilterBilinear);
 }
 
+namespace {
+
+// Calls `work(from, to)` for all of the rows, in parts with an even start.
+void InStrips(WorkerPool* pool, int rows, const std::function<void(int, int)>& work) {
+    constexpr int kStripRows = 128;
+    if (pool == nullptr || rows <= kStripRows) {
+        work(0, rows);
+        return;
+    }
+    pool->Run((rows + kStripRows - 1) / kStripRows, [&](int strip) {
+        work(strip * kStripRows, std::min((strip + 1) * kStripRows, rows));
+    });
+}
+
+ptrdiff_t RowOffset(int row, int stride) {
+    return static_cast<ptrdiff_t>(row) * stride;
+}
+
+}  // namespace
+
 bool ScaleToYuv(const I420Image& source, const Rect& crop, Size output,
-                const YuvDestination& destination, I420Image* scratch) {
+                const YuvDestination& destination, I420Image* scratch, WorkerPool* pool) {
     const int cw = (output.width + 1) / 2;
-    const int ch = (output.height + 1) / 2;
 
     if (destination.c_step == 1) {
         // Planar: scale straight into the buffer.
@@ -278,36 +299,45 @@ bool ScaleToYuv(const I420Image& source, const Rect& crop, Size output,
         return false;
     }
 
-    int ys, uvs;
-    const Planes scaled = CropScale(source, crop, output, scratch, &ys, &uvs);
-    libyuv::CopyPlane(scaled.y, ys, destination.y, destination.y_stride, output.width,
-                      output.height);
-    if (destination.cr == destination.cb + 1) {  // NV12
-        libyuv::MergeUVPlane(scaled.u, uvs, scaled.v, uvs, destination.cb, destination.c_stride, cw,
-                             ch);
-    } else if (destination.cb == destination.cr + 1) {  // NV21
-        libyuv::MergeUVPlane(scaled.v, uvs, scaled.u, uvs, destination.cr, destination.c_stride, cw,
-                             ch);
-    } else {
+    const bool nv12 = destination.cr == destination.cb + 1;
+    if (!nv12 && destination.cb != destination.cr + 1) {
         LOG(ERROR) << "unsupported interleaved chroma layout";
         return false;
     }
+
+    int ys, uvs;
+    const Planes scaled = CropScale(source, crop, output, scratch, &ys, &uvs);
+    const uint8_t* const first = nv12 ? scaled.u : scaled.v;
+    const uint8_t* const second = nv12 ? scaled.v : scaled.u;
+    uint8_t* const chroma = nv12 ? destination.cb : destination.cr;
+    InStrips(pool, output.height, [&](int from, int to) {
+        libyuv::CopyPlane(scaled.y + RowOffset(from, ys), ys,
+                          destination.y + RowOffset(from, destination.y_stride),
+                          destination.y_stride, output.width, to - from);
+        const int row = from / 2;
+        libyuv::MergeUVPlane(first + RowOffset(row, uvs), uvs, second + RowOffset(row, uvs), uvs,
+                             chroma + RowOffset(row, destination.c_stride), destination.c_stride,
+                             cw, (to + 1) / 2 - row);
+    });
     return true;
 }
 
 bool ScaleToRgba(const I420Image& source, const Rect& crop, Size output,
-                 const RgbaDestination& destination, I420Image* scratch) {
+                 const RgbaDestination& destination, I420Image* scratch, WorkerPool* pool) {
     int ys, uvs;
     const Planes scaled = CropScale(source, crop, output, scratch, &ys, &uvs);
     // libyuv's ABGR is R, G, B, A in memory.
-    const int result = source.full_range
-                               ? libyuv::J420ToABGR(scaled.y, ys, scaled.u, uvs, scaled.v, uvs,
-                                                    destination.data, destination.stride_bytes,
-                                                    output.width, output.height)
-                               : libyuv::I420ToABGR(scaled.y, ys, scaled.u, uvs, scaled.v, uvs,
-                                                    destination.data, destination.stride_bytes,
-                                                    output.width, output.height);
-    return result == 0;
+    const auto convert = source.full_range ? &libyuv::J420ToABGR : &libyuv::I420ToABGR;
+    std::atomic<bool> ok = true;
+    InStrips(pool, output.height, [&](int from, int to) {
+        const ptrdiff_t chroma = RowOffset(from / 2, uvs);
+        if (convert(scaled.y + RowOffset(from, ys), ys, scaled.u + chroma, uvs, scaled.v + chroma,
+                    uvs, destination.data + RowOffset(from, destination.stride_bytes),
+                    destination.stride_bytes, output.width, to - from) != 0) {
+            ok = false;
+        }
+    });
+    return ok;
 }
 
 void FillBlack(I420Image* image) {

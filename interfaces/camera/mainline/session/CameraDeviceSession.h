@@ -5,11 +5,13 @@
 
 #pragma once
 
+#include <array>
 #include <condition_variable>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -29,6 +31,7 @@
 #include "session/GraphicBuffers.h"
 #include "session/PipelineController.h"
 #include "utils/Metadata.h"
+#include "utils/WorkerPool.h"
 
 namespace aidl::android::hardware::camera::mainline {
 
@@ -114,6 +117,15 @@ class CameraDeviceSession : public device::BnCameraDeviceSession {
         std::vector<OutputBuffer> outputs;
     };
 
+    // What is left of a request once its frame is processed.
+    struct Delivery {
+        PendingRequest request;
+        const I420Image* image;
+        // The part of it to deliver.
+        Rect region;
+        Metadata metadata;
+    };
+
     // Checks a request and turns it into a PendingRequest; binder thread.
     ::aidl::android::hardware::camera::common::Status Prepare(const device::CaptureRequest& request,
                                                               PendingRequest* pending);
@@ -123,8 +135,15 @@ class CameraDeviceSession : public device::BnCameraDeviceSession {
     // Worker thread.
     void Run();
     void Process(PendingRequest& request, uint8_t pipeline_depth);
+    // Waits for the outputs of the previous request, so that everything stays
+    // in order and its image can be reused.
+    void FinishDelivery();
     // Lights the flash or turns it off.
     void LightFlash(bool lit);
+    // Delivery thread: writes the outputs of a request while the worker is on
+    // the next one. The worker itself delivers stills.
+    void RunDeliveries();
+    void Deliver(Delivery& delivery);
     // Returns all buffers of a request with an error.
     void Fail(PendingRequest& request, device::ErrorCode code);
     // Writes one output; false if the buffer has to be returned with an error.
@@ -150,6 +169,9 @@ class CameraDeviceSession : public device::BnCameraDeviceSession {
     bool stopping_ = false;
     bool flushing_ = false;
     bool busy_ = false;
+    // Set by the worker when empty, reset by the delivery thread when done.
+    std::optional<Delivery> delivery_;
+    bool no_more_deliveries_ = false;
     std::deque<PendingRequest> queue_;
     std::map<int32_t, OutputStream> streams_;
     // Imported buffers by stream ID and buffer ID.
@@ -160,19 +182,31 @@ class CameraDeviceSession : public device::BnCameraDeviceSession {
     // Only used by the worker thread (and configureStreams(), while the
     // worker is idle).
     CaptureStream capture_;
-    I420Image frame_;
+    // What the capture mode was picked for, see CameraDescription::Replan().
+    std::vector<Size> planned_sizes_;
+    int32_t planned_fps_ = 0;
+    // One for the worker and one being delivered.
+    std::array<I420Image, 2> frames_;
+    size_t frame_ = 0;
     RawFrame raw_frame_;
-    I420Image scratch_;
     JpegContext jpeg_context_;
-    JpegWorkspace jpeg_workspace_;
     bool device_lost_ = false;
     FlashControl flash_control_;
     bool flash_lit_ = false;
 
+    // Only used by Deliver(), i.e. by one thread at a time.
+    WorkerPool delivery_pool_{4};
+    I420Image scratch_;
+    JpegWorkspace jpeg_workspace_;
+
     // Serializes results written to result_queue_ and sent to the framework.
     std::mutex result_lock_;
 
+    // Nothing queued or in progress; with lock_ held.
+    bool IsIdle() const { return queue_.empty() && !busy_ && !delivery_.has_value(); }
+
     std::thread worker_;
+    std::thread delivery_thread_;
 };
 
 }  // namespace aidl::android::hardware::camera::mainline

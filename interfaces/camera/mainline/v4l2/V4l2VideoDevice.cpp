@@ -97,12 +97,15 @@ class V4l2VideoDevice : public VideoDevice {
     struct MappedPlane {
         void* address = MAP_FAILED;
         size_t length = 0;
+        unique_fd dmabuf;
     };
     using MappedBuffer = std::vector<MappedPlane>;
 
     // Fills the plane array of a v4l2_buffer for the multi-planar API.
     void PrepareBuffer(v4l2_buffer* buffer, v4l2_plane* planes, uint32_t index) const;
     void ReleaseBuffers();
+    // The dma-buf of a plane of a camera sensor, invalid when not supported.
+    unique_fd ExportPlane(uint32_t index, uint32_t plane) const;
 
     uint32_t BufferType() const {
         return info_.multiplanar ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -392,7 +395,7 @@ Result<void> V4l2VideoDevice::StartStreaming(uint32_t buffer_count) {
                 ReleaseBuffers();
                 return Error(error) << info_.name << ": mmap buffer " << index;
             }
-            mapped.push_back({address, length});
+            mapped.push_back({address, length, ExportPlane(index, plane)});
         }
         buffers_.push_back(std::move(mapped));
     }
@@ -425,6 +428,20 @@ void V4l2VideoDevice::StopStreaming() {
         LOG(DEBUG) << info_.name << ": streaming stopped";
     }
     ReleaseBuffers();
+}
+
+unique_fd V4l2VideoDevice::ExportPlane(uint32_t index, uint32_t plane) const {
+    if ((info_.device_caps & V4L2_CAP_IO_MC) == 0) return {};
+    v4l2_exportbuffer request = {};
+    request.type = BufferType();
+    request.index = index;
+    request.plane = plane;
+    request.flags = O_CLOEXEC | O_RDONLY;
+    if (Xioctl(fd_.get(), VIDIOC_EXPBUF, &request) != 0) {
+        PLOG(DEBUG) << info_.name << ": VIDIOC_EXPBUF";
+        return {};
+    }
+    return unique_fd(request.fd);
 }
 
 void V4l2VideoDevice::ReleaseBuffers() {
@@ -478,8 +495,9 @@ Result<CapturedFrame> V4l2VideoDevice::DequeueFrame(std::chrono::milliseconds ti
             frame.planes.push_back({static_cast<const uint8_t*>(mapped[plane].address), 0});
             continue;
         }
-        frame.planes.push_back(
-                {static_cast<const uint8_t*>(mapped[plane].address) + offset, used - offset});
+        frame.planes.push_back({static_cast<const uint8_t*>(mapped[plane].address) + offset,
+                                used - offset, mapped[plane].dmabuf.get(), mapped[plane].length,
+                                offset});
     }
     return frame;
 }

@@ -133,7 +133,7 @@ std::shared_ptr<const CameraDescription> CameraDescription::Create(const CameraC
 CameraDescription::CameraDescription(const CameraCandidate& candidate, int32_t flash_levels)
     : candidate_(candidate),
       flash_levels_(flash_levels),
-      planner_(candidate.formats),
+      planner_(candidate.formats, candidate.gpu_isp),
       raw_mode_(planner_.RawMode()),
       has_metering_(!candidate.formats.empty() &&
                     std::all_of(candidate.formats.begin(), candidate.formats.end(),

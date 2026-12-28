@@ -24,6 +24,15 @@ FormatDescription Format(uint32_t fourcc, std::vector<FrameSize> sizes, bool emu
     return format;
 }
 
+// Unbinned 16:9 modes with more pixels than the 4:3 one that shows more.
+std::vector<FormatDescription> WideSensor() {
+    return {Format(V4L2_PIX_FMT_SRGGB10P,
+                   {Frame(6528, 3672, {{1, 30}, {1, 15}}), Frame(3840, 2160, {{1, 30}, {1, 15}}),
+                    Frame(3264, 2448, {{1, 60}, {1, 30}, {1, 15}}),
+                    Frame(3264, 1836, {{1, 60}, {1, 30}, {1, 15}}),
+                    Frame(1632, 1224, {{1, 120}, {1, 60}, {1, 30}, {1, 15}})})};
+}
+
 // A typical USB 2.0 webcam: YUYV is slow at high resolutions, MJPEG is not.
 std::vector<FormatDescription> Webcam() {
     return {
@@ -56,13 +65,7 @@ TEST(StreamPlannerTest, OutputSizesIncludeStandardSizes) {
 }
 
 TEST(StreamPlannerTest, WideSensorModes) {
-    // Unbinned 16:9 modes with more pixels than the 4:3 one that shows more.
-    StreamPlanner planner({Format(V4L2_PIX_FMT_SRGGB10P,
-                                  {Frame(6528, 3672, {{1, 30}, {1, 15}}),
-                                   Frame(3840, 2160, {{1, 30}, {1, 15}}),
-                                   Frame(3264, 2448, {{1, 60}, {1, 30}, {1, 15}}),
-                                   Frame(3264, 1836, {{1, 60}, {1, 30}, {1, 15}}),
-                                   Frame(1632, 1224, {{1, 120}, {1, 60}, {1, 30}, {1, 15}})})});
+    StreamPlanner planner(WideSensor());
     EXPECT_EQ(planner.MaxSize(), (Size{3264, 2448}));
     ASSERT_TRUE(planner.RawMode().has_value());
     EXPECT_EQ(planner.RawMode()->size, (Size{3264, 2448}));
@@ -76,6 +79,27 @@ TEST(StreamPlannerTest, WideSensorModes) {
         const int fps = output.size.Area() > 1920 * 1080 ? 30 : 60;
         EXPECT_NEAR(1e9 / output.min_frame_duration_ns, fps, 0.1) << output.size.width;
     }
+}
+
+TEST(StreamPlannerTest, EnlargesForFrameRate) {
+    StreamPlanner planner(WideSensor(), /*gpu=*/true);
+    const auto plan = [&](const std::vector<Size>& outputs, int32_t fps) {
+        return planner.Plan(outputs, fps)->size;
+    };
+    // 3264x1836 at 60 fps is enough for 2160p, but only when that is wanted.
+    EXPECT_EQ(plan({{1280, 720}, {3840, 2160}}, 60), (Size{3264, 1836}));
+    EXPECT_EQ(plan({{1280, 720}, {3840, 2160}}, 30), (Size{3840, 2160}));
+    EXPECT_EQ(plan({{1280, 720}, {3840, 2160}}, 24), (Size{3840, 2160}));
+    EXPECT_EQ(plan({{1920, 1080}}, 60), (Size{3264, 1836}));
+    EXPECT_EQ(plan({{1280, 720}}, 60), (Size{1632, 1224}));
+    // Too large for that.
+    EXPECT_EQ(plan({{6528, 3672}}, 60), (Size{6528, 3672}));
+    for (const auto& output : planner.OutputSizes()) {
+        const int fps = output.size.Area() > 3840 * 2160 ? 30 : 60;
+        EXPECT_NEAR(1e9 / output.min_frame_duration_ns, fps, 0.1) << output.size.width;
+    }
+    // The CPU does not enlarge.
+    EXPECT_EQ(StreamPlanner(WideSensor()).Plan({{3840, 2160}}, 60)->size, (Size{3840, 2160}));
 }
 
 TEST(StreamPlannerTest, OutputDurationIsFastestContainingMode) {

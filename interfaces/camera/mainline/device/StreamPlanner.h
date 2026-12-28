@@ -56,7 +56,14 @@ struct OutputSize {
 // by any capture size that contains it.
 class StreamPlanner {
   public:
-    explicit StreamPlanner(const std::vector<FormatDescription>& formats);
+    static constexpr int32_t kDefaultFrameRate = 30;
+    // How much larger than the capture size an output may be for the sake of a
+    // higher frame rate, e.g. 3840x2160 at 60 fps from 3264x1836.
+    static constexpr double kMaxEnlargement = 1.25;
+
+    // `gpu`: raw frames are processed on the GPU, which is fast enough for
+    // large outputs at more than 30 fps, and can enlarge.
+    explicit StreamPlanner(const std::vector<FormatDescription>& formats, bool gpu = false);
 
     // Largest first.
     const std::vector<OutputSize>& OutputSizes() const { return output_sizes_; }
@@ -72,10 +79,11 @@ class StreamPlanner {
     // Picks the capture mode for a set of outputs, or nullopt when there is
     // none that contains all of them.
     //
-    // Preferred are, in order: 30 fps or more (up to 30 fps, a higher frame
-    // rate wins), the smallest size, an uncompressed format, a format not
-    // emulated by the driver.
-    std::optional<CaptureMode> Plan(const std::vector<Size>& outputs) const;
+    // Preferred are, in order: `fps` or more (up to `fps`, a higher frame rate
+    // wins), a size that contains the outputs over one to enlarge, the smallest
+    // size, an uncompressed format, a format not emulated by the driver.
+    std::optional<CaptureMode> Plan(const std::vector<Size>& outputs,
+                                    int32_t fps = kDefaultFrameRate) const;
     // As Plan(), but the capture mode must be the raw Bayer mode of
     // `raw_size` exactly, so a RAW output gets unscaled sensor samples.
     std::optional<CaptureMode> PlanRaw(const std::vector<Size>& outputs, Size raw_size) const;
@@ -86,6 +94,10 @@ class StreamPlanner {
     const std::vector<CaptureMode>& Modes() const { return modes_; }
 
   private:
+    // Whether `mode` can feed outputs up to `size` by enlarging a little.
+    bool Enlarges(const CaptureMode& mode, const Size& size) const;
+
+    const bool gpu_;
     std::vector<CaptureMode> modes_;
     std::vector<OutputSize> output_sizes_;
     Size max_size_;

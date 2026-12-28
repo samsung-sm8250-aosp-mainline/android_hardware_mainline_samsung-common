@@ -67,6 +67,11 @@ class CameraDescription {
     // Returns nullopt, with the reason in `why`, if it is not supported.
     std::optional<CaptureMode> PlanStreams(const device::StreamConfiguration& config,
                                            std::string* why) const;
+    // The capture mode for outputs of `sizes` at up to `fps`; nullopt to keep
+    // the one PlanStreams() picked.
+    std::optional<CaptureMode> Replan(const std::vector<Size>& sizes, int32_t fps) const {
+        return sizes.empty() ? std::nullopt : planner_.Plan(sizes, fps);
+    }
 
   private:
     CameraDescription(const CameraCandidate& candidate, int32_t flash_levels);

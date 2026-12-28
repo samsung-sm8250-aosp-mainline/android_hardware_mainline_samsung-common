@@ -1,0 +1,66 @@
+/*
+ * SPDX-FileCopyrightText: The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+#include "convert/Image.h"
+#include "device/StreamPlanner.h"
+#include "isp/BayerFormat.h"
+
+namespace aidl::android::hardware::camera::mainline {
+
+// The part of SoftIsp that turns a raw frame into an image, on the GPU with
+// Vulkan compute shaders (see shaders/). It reads the capture buffer in place
+// and scales to any size. Loads the Vulkan driver at runtime: without one, or
+// without the features it needs, there is no GpuIsp.
+class GpuIsp {
+  public:
+    struct Job {
+        BayerFormat bayer;
+        // The capture buffer, and where the frame is in it.
+        int dmabuf = -1;
+        size_t dmabuf_size = 0;
+        uint32_t offset = 0;
+        uint32_t stride = 0;
+        Size frame;
+        // Even position and size; of whole blocks of 4 when `half`.
+        Rect region;
+        bool half = false;
+        // Size of the output, which shows `region`.
+        Size output;
+        int black = 0;
+        int white = 0;
+        // Red, green and blue, including digital gain.
+        std::array<double, 3> gains = {1.0, 1.0, 1.0};
+        // 0: plain interpolation, for noisy frames; 1: sharpest.
+        double detail = 1.0;
+        double saturation = 1.0;
+        // Row-major colour correction matrix, may be null.
+        const std::array<double, 9>* ccm = nullptr;
+    };
+
+    // Null when there is no suitable GPU.
+    static std::unique_ptr<GpuIsp> Create();
+    virtual ~GpuIsp() = default;
+
+    static bool Supports(const BayerFormat& bayer);
+
+    // Starts a job. False when it failed, after which the GPU should not be
+    // used any more.
+    virtual bool Submit(const Job& job) = 0;
+    // Waits for the job and lends its result to `out`. The memory is reused
+    // once no image refers to it.
+    virtual bool Finish(I420Image* out) = 0;
+    // Lets go of the capture buffers seen so far. To be called before they
+    // are freed.
+    virtual void ReleaseBuffers() = 0;
+};
+
+}  // namespace aidl::android::hardware::camera::mainline

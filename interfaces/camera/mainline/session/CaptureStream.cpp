@@ -103,7 +103,12 @@ void CaptureStream::Configure(const CaptureMode& mode) {
     raw_ = IsIspPixelFormat(mode.fourcc);
     view_ = {};
     image_region_ = {};
-    image_scale_ = 1;
+    image_size_ = {};
+}
+
+void CaptureStream::UseGpu(const std::string& devfreq) {
+    gpu_clock_.emplace(devfreq);
+    gpu_ = std::async(std::launch::async, &GpuIsp::Create);
 }
 
 Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
@@ -138,6 +143,7 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
         if (auto started = device_->StartStreaming(kPipelineMaxDepth); !started.ok()) {
             return started.error();
         }
+        if (raw_ && gpu_clock_.has_value()) gpu_clock_->Raise();
         // Only a sensor of its own has a frame length to change.
         if (raw_) isp_3a_.Start(pipeline_ != nullptr ? mode_.size.height : 0);
         focus_control_.Start();
@@ -176,17 +182,23 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
     return {};
 }
 
-void CaptureStream::SetView(const Rect& region, bool half) {
+void CaptureStream::SetView(const Rect& region, double scale) {
     view_.region = region;
-    view_.half = half;
+    // No less than half: AF looks at the details of the image, too.
+    view_.half = scale <= 0.5;
+    view_.scale = std::max(scale, 0.5);
 }
 
 Rect CaptureStream::ToImage(const Rect& region) const {
-    if (!raw_) return region;
-    Rect result = {(region.x - image_region_.x) / image_scale_,
-                   (region.y - image_region_.y) / image_scale_, region.width / image_scale_,
-                   region.height / image_scale_};
-    const Size size = {image_region_.width / image_scale_, image_region_.height / image_scale_};
+    if (!raw_ || image_region_.width <= 0 || image_region_.height <= 0) return region;
+    const auto map = [](int32_t value, int32_t to, int32_t from) {
+        return static_cast<int32_t>(static_cast<int64_t>(value) * to / from);
+    };
+    const Size& size = image_size_;
+    Rect result = {map(region.x - image_region_.x, size.width, image_region_.width),
+                   map(region.y - image_region_.y, size.height, image_region_.height),
+                   map(region.width, size.width, image_region_.width),
+                   map(region.height, size.height, image_region_.height)};
     result.width = std::clamp(result.width, 2, std::max(size.width, 2));
     result.height = std::clamp(result.height, 2, std::max(size.height, 2));
     result.x = std::clamp(result.x, 0, std::max(size.width - result.width, 0));
@@ -196,16 +208,23 @@ Rect CaptureStream::ToImage(const Rect& region) const {
 
 bool CaptureStream::Convert(const CapturedFrame& frame, I420Image* image) {
     if (!raw_) return ConvertToI420(*format_, frame, image);
+    if (gpu_.valid()) isp_.UseGpu(gpu_.get());
     IspOptions options = view_;
-    options.still_gain = still_capture_ ? isp_3a_.gain_factor() : 0.0;
+    options.gain = isp_3a_.gain_factor();
+    options.still_gain = still_capture_ ? options.gain : 0.0;
     if (!isp_.Process(*format_, frame, isp_3a_.params(), image, options)) return false;
 
-    const int scale = isp_.region().width / std::max(image->width(), 1);
+    // Pixels of the image per pixel of the frame, but for rounding.
+    const auto scale = [](Size size, const Rect& region) {
+        return static_cast<double>(size.width) / std::max(region.width, 1);
+    };
+    const bool rescaled = std::abs(scale(image->size(), isp_.region()) -
+                                   scale(image_size_, image_region_)) > 0.01;
     // Stills are processed differently, and do not take part in AF.
-    if (!still_capture_ && (scale != image_scale_ || !(isp_.region() == image_region_))) {
-        focus_control_.Rebase(/*rescaled=*/scale != image_scale_);
+    if (!still_capture_ && (rescaled || !(isp_.region() == image_region_))) {
+        focus_control_.Rebase(rescaled);
     }
-    image_scale_ = scale;
+    image_size_ = image->size();
     image_region_ = isp_.region();
     return true;
 }
@@ -257,7 +276,12 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, 
                         image_region_.x / width, image_region_.y / height,
                         (image_region_.x + image_region_.width) / width,
                         (image_region_.y + image_region_.height) / height};
-                focus_control_.Update(focus_control_.MeasureSharpnessInRegion(*image, view),
+                // Takes a while for large images.
+                const double sharpness =
+                        focus_control_.has_lens()
+                                ? focus_control_.MeasureSharpnessInRegion(*image, view)
+                                : 0.0;
+                focus_control_.Update(sharpness,
                                       frame->timestamp_ns, ae_locked_ || isp_3a_.converged());
             }
         }
@@ -278,7 +302,9 @@ Result<int64_t> CaptureStream::Capture(I420Image* image, int64_t not_before_ns, 
 
 void CaptureStream::Stop() {
     if (raw_ && device_->IsStreaming()) isp_3a_.Stop();
+    isp_.ReleaseBuffers();
     device_->StopStreaming();
+    if (gpu_clock_.has_value()) gpu_clock_->Restore();
 }
 
 int64_t CaptureStream::FrameDurationNs() const {

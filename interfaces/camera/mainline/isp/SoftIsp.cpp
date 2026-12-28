@@ -17,8 +17,9 @@ namespace aidl::android::hardware::camera::mainline {
 
 namespace {
 
-// Statistics come from every kStatsStep-th 2x2 block in both directions.
-constexpr uint32_t kStatsStep = 4;
+// Statistics come from every n-th 2x2 block in both directions: 4th up to this
+// width, then 8th. They need as many blocks of a large frame as of a small one.
+constexpr int kMaxFineStatsWidth = 2048;
 // Samples at or above this fraction of the white level count as clipped.
 constexpr double kClipped = 0.95;
 // Block luminance histogram bins for the highlight percentile.
@@ -275,7 +276,6 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
     }
 
     if (pool_ == nullptr) pool_ = std::make_unique<WorkerPool>();
-    BuildLuts(*bayer, params, still);
     const int white = (1 << bayer->bits) - 1;
     const Source source = {
             .bayer = *bayer,
@@ -286,8 +286,22 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
             .black = std::clamp(black_level_.value_or(16 << (bayer->bits - 8)), 0, white - 1),
             .white = white,
     };
+    // Its memory may be needed for the new image.
+    out->Release();
+    // The statistics are gathered meanwhile.
+    const bool submitted =
+            !still && SubmitToGpu(source, frame.planes[0], params, options, half);
     GatherStats(source, options);
+    if (submitted) {
+        if (gpu_->Finish(out)) {
+            out->full_range = false;
+            return true;
+        }
+        LOG(ERROR) << "GPU failed, using the CPU from now on";
+        gpu_failed_ = true;
+    }
 
+    BuildLuts(*bayer, params, still);
     const int scale = half ? 2 : 1;
     out->Resize(region_.width / scale, region_.height / scale);
     out->full_range = false;
@@ -323,6 +337,37 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
     return true;
 }
 
+bool SoftIsp::SubmitToGpu(const Source& source, const CapturedFrame::Plane& plane,
+                          const IspParams& params, const IspOptions& options, bool half) {
+    if (!uses_gpu() || plane.dmabuf < 0 || !GpuIsp::Supports(source.bayer)) return false;
+    const auto scaled = [&](int32_t size) {
+        return std::max(static_cast<int32_t>(std::lround(size * options.scale / 2.0)) * 2, 2);
+    };
+    const GpuIsp::Job job = {
+            .bayer = source.bayer,
+            .dmabuf = plane.dmabuf,
+            .dmabuf_size = plane.dmabuf_size,
+            .offset = static_cast<uint32_t>(plane.dmabuf_offset),
+            .stride = source.stride,
+            .frame = {source.width, source.height},
+            .region = region_,
+            .half = half,
+            .output = {scaled(region_.width), scaled(region_.height)},
+            .black = source.black,
+            .white = source.white,
+            .gains = {params.red_gain * params.digital_gain, params.digital_gain,
+                      params.blue_gain * params.digital_gain},
+            // Sharpening noise makes it worse.
+            .detail = std::clamp(1.0 - std::log2(std::max(options.gain, 1.0)) / 5.0, 0.0, 1.0),
+            .saturation = ccm_.has_value() ? 1.0 : kSaturation,
+            .ccm = ccm_.has_value() ? &*ccm_ : nullptr,
+    };
+    if (gpu_->Submit(job)) return true;
+    LOG(ERROR) << "GPU failed, using the CPU from now on";
+    gpu_failed_ = true;
+    return false;
+}
+
 void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
     struct Sums {
         double colors[4] = {};
@@ -344,10 +389,10 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
     const Rect& spot = options.metering;
     const bool whole = view.width == source.width && view.height == source.height;
     const bool has_spot = spot.width > 0 && spot.height > 0;
-    constexpr int kStep = 2 * kStatsStep;
+    const int step = 2 * (source.width > kMaxFineStatsWidth ? 8 : 4);
     // Rows of blocks per chunk.
     constexpr int kChunkBlocks = 8;
-    const int block_rows = ChunkCount(source.height, kStep);
+    const int block_rows = ChunkCount(source.height, step);
     const int chunks = ChunkCount(block_rows, kChunkBlocks);
     std::vector<Sums> partial(chunks);
 
@@ -355,11 +400,11 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
         Sums sums;
         const int end = std::min((chunk + 1) * kChunkBlocks, block_rows);
         for (int block_row = chunk * kChunkBlocks; block_row < end; ++block_row) {
-            const int y = block_row * kStep;
+            const int y = block_row * step;
             const uint8_t* top = source.data + static_cast<size_t>(y) * source.stride;
             const uint8_t* bottom = top + source.stride;
             const double cy = std::abs(y + 1 - view.y - view.height / 2.0) / (view.height / 2.0);
-            for (int x = 0; x < source.width; x += kStep) {
+            for (int x = 0; x < source.width; x += step) {
                 const int values[4] = {SampleAt(bayer, top, x), SampleAt(bayer, top, x + 1),
                                        SampleAt(bayer, bottom, x), SampleAt(bayer, bottom, x + 1)};
                 double block = 0.0;

@@ -94,6 +94,12 @@ struct CapturedFrame {
     struct Plane {
         const uint8_t* data = nullptr;
         size_t bytes_used = 0;
+        // The whole buffer as a dma-buf, for other devices to read; -1 when it
+        // is not available. Owned by the device, until streaming stops.
+        int dmabuf = -1;
+        size_t dmabuf_size = 0;
+        // Where `data` is in it.
+        size_t dmabuf_offset = 0;
     };
     std::vector<Plane> planes;
     // CLOCK_MONOTONIC time of the frame in nanoseconds, 0 when the driver

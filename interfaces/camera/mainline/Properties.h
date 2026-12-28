@@ -50,8 +50,13 @@ struct Properties {
     // expect; some CTS tests fail with it.
     bool advertise_rgb = false;
 
-    // Use raw Bayer sensors through the software ISP (CPU). False: skip them.
+    // Use raw Bayer sensors through the software ISP. False: skip them.
     bool software_isp = true;
+    // Run the software ISP on the GPU, with Vulkan, where possible.
+    bool gpu_isp = false;
+    // Directory of the GPU in /sys/class/devfreq, to keep it at its highest
+    // clock meanwhile. Needs a writable min_freq. Empty: leave it alone.
+    std::string gpu_devfreq;
 
     // False: leave JPEG_1X8 out of the formats of media controller sensors,
     // for those whose JPEG mode is a still capture that cannot stream.

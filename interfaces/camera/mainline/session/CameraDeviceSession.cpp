@@ -51,6 +51,8 @@ constexpr size_t kMetadataQueueSize = 1 << 20;
 
 // Longest time to wait for the consumer to release an output buffer.
 constexpr int kAcquireFenceTimeoutMs = 1000;
+// How long the end of the last request may take after its result.
+constexpr std::chrono::milliseconds kIdleTimeout{500};
 
 bool IsEmpty(const NativeHandle& handle) {
     return handle.fds.empty() && handle.ints.empty();
@@ -66,14 +68,17 @@ PixelFormat EffectiveFormat(const device::Stream& stream, bool prefer_rgb) {
     return prefer_rgb && !encoder ? PixelFormat::RGBA_8888 : PixelFormat::YCBCR_420_888;
 }
 
-// Whether an output of `size` that shows `view` of the frame does not get any
-// sharper with more than half the resolution of the frame.
-bool HalfSuffices(PixelFormat format, Size size, const Rect& view) {
-    if (format == PixelFormat::BLOB) return false;
+// The resolution, relative to the frame, above which an output of `size` that
+// shows `view` of the frame does not get any sharper.
+double SufficientScale(PixelFormat format, Size size, const Rect& view) {
+    if (format == PixelFormat::BLOB) return 1.0;
     // Has its own copy of the frame.
-    if (format == PixelFormat::RAW16) return true;
+    if (format == PixelFormat::RAW16) return 0.0;
     const Rect crop = CenterCropToAspect(view, size);
-    return size.width <= crop.width / 2 && size.height <= crop.height / 2;
+    // Do not enlarge more than a capture mode may need, see StreamPlanner.
+    return std::min(std::max(static_cast<double>(size.width) / std::max(crop.width, 1),
+                             static_cast<double>(size.height) / std::max(crop.height, 1)),
+                    StreamPlanner::kMaxEnlargement);
 }
 
 }  // namespace
@@ -108,6 +113,7 @@ std::shared_ptr<CameraDeviceSession> CameraDeviceSession::Create(
         return nullptr;
     }
     session->worker_ = std::thread([raw = session.get()] { raw->Run(); });
+    session->delivery_thread_ = std::thread([raw = session.get()] { raw->RunDeliveries(); });
     LOG(INFO) << session->name_ << ": session opened";
     *status = Status::OK;
     return session;
@@ -130,6 +136,7 @@ CameraDeviceSession::CameraDeviceSession(std::string name,
                description_->candidate().properties.ae_target,
                description_->candidate().properties.ccm),
       flash_control_(flash_ != nullptr) {
+    if (description_->candidate().gpu_isp) capture_.UseGpu(description_->candidate().gpu_devfreq);
     jpeg_context_.characteristics = &description_->characteristics();
     jpeg_context_.make = ::android::base::GetProperty("ro.product.manufacturer", "");
     // External cameras are their own product.
@@ -166,6 +173,12 @@ bool CameraDeviceSession::IsClosed() {
     }
     changed_.notify_all();
     if (worker_.joinable()) worker_.join();
+    {
+        std::lock_guard<std::mutex> lock(lock_);
+        no_more_deliveries_ = true;
+    }
+    changed_.notify_all();
+    if (delivery_thread_.joinable()) delivery_thread_.join();
 
     std::lock_guard<std::mutex> lock(lock_);
     capture_.Stop();
@@ -187,9 +200,10 @@ bool CameraDeviceSession::IsClosed() {
         return ToBinderStatus(Status::ILLEGAL_ARGUMENT);
     }
 
-    std::lock_guard<std::mutex> lock(lock_);
+    std::unique_lock<std::mutex> lock(lock_);
     if (closed_ || stopping_) return ToBinderStatus(Status::INTERNAL_ERROR);
-    if (!queue_.empty() || busy_) {
+    // Results are sent a moment before a request is over.
+    if (!changed_.wait_for(lock, kIdleTimeout, [&] { return IsIdle(); })) {
         LOG(ERROR) << name_ << ": configureStreams with requests in flight";
         return ToBinderStatus(Status::INTERNAL_ERROR);
     }
@@ -228,6 +242,16 @@ bool CameraDeviceSession::IsClosed() {
         it = buffer_cache_.erase(it);
     }
     streams_ = std::move(streams);
+    planned_sizes_.clear();
+    for (const auto& [id, stream] : streams_) {
+        if (stream.format == PixelFormat::RAW16) {
+            // Needs the mode it got.
+            planned_sizes_.clear();
+            break;
+        }
+        planned_sizes_.push_back(stream.size);
+    }
+    planned_fps_ = StreamPlanner::kDefaultFrameRate;
     capture_.Configure(*mode);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -253,7 +277,7 @@ bool CameraDeviceSession::IsClosed() {
     if (closed_) return ::ndk::ScopedAStatus::ok();
     flushing_ = true;
     changed_.notify_all();
-    changed_.wait(lock, [&] { return queue_.empty() && !busy_; });
+    changed_.wait(lock, [&] { return IsIdle(); });
     flushing_ = false;
     return ::ndk::ScopedAStatus::ok();
 }
@@ -432,6 +456,7 @@ void CameraDeviceSession::Run() {
         }
 
         if (discard) {
+            FinishDelivery();
             Fail(request, ErrorCode::ERROR_REQUEST);
         } else {
             Process(request, depth);
@@ -447,15 +472,23 @@ void CameraDeviceSession::Run() {
 
 void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_depth) {
     if (device_lost_) {
+        FinishDelivery();
         Fail(request, ErrorCode::ERROR_REQUEST);
         return;
     }
 
     RequestSettings parsed = ParseSettings(*request.settings, *description_);
+    if (parsed.fps_range[1] != planned_fps_) {
+        // Another capture mode may be the better one now.
+        planned_fps_ = parsed.fps_range[1];
+        const auto mode = description_->Replan(planned_sizes_, planned_fps_);
+        if (mode.has_value() && mode->size != capture_.mode().size) capture_.Configure(*mode);
+    }
     for (auto* spot : {&parsed.af_region, &parsed.ae_region}) {
         *spot = ToCaptureFraction(*spot, description_->active_array(), capture_.size());
     }
     FlashControl::Plan flash;
+    I420Image& frame = frames_[frame_];
     const ::android::base::Result<int64_t> captured = [&]() -> ::android::base::Result<int64_t> {
         if (auto prepared = capture_.Prepare(parsed); !prepared.ok()) {
             LightFlash(false);
@@ -486,13 +519,12 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
                                           });
         const Rect view =
                 ToCaptureCoordinates(parsed.region, description_->active_array(), capture_.size());
-        const bool half = std::all_of(request.outputs.begin(), request.outputs.end(),
-                                      [&](const OutputBuffer& output) {
-                                          return HalfSuffices(output.stream.format,
-                                                              output.stream.size, view);
-                                      });
-        capture_.SetView(view, half);
-        return capture_.Capture(&frame_, flash.not_before_ns, want_raw ? &raw_frame_ : nullptr);
+        double scale = 0.0;
+        for (const auto& output : request.outputs) {
+            scale = std::max(scale, SufficientScale(output.stream.format, output.stream.size, view));
+        }
+        capture_.SetView(view, scale);
+        return capture_.Capture(&frame, flash.not_before_ns, want_raw ? &raw_frame_ : nullptr);
     }();
     if (!captured.ok() || (flash.lit && !flash.keep_lit)) {
         // Fired for this frame only.
@@ -500,6 +532,7 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
         flash_control_.Unlit();
     }
     if (!captured.ok()) {
+        FinishDelivery();
         LOG(ERROR) << name_ << ": request " << request.frame_number << ": "
                    << captured.error().message();
         if (captured.error().code().value() == ENODEV) {
@@ -514,7 +547,7 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
         return;
     }
     const int64_t timestamp = *captured;
-    if (flash_control_.WantsBrightness(parsed)) flash_control_.SetBrightness(MeanLuma(frame_));
+    if (flash_control_.WantsBrightness(parsed)) flash_control_.SetBrightness(MeanLuma(frame));
 
     NotifyMsg shutter;
     shutter.set<NotifyMsg::Tag::shutter>(ShutterMsg{.frameNumber = request.frame_number,
@@ -524,30 +557,12 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
 
     // Camera privacy: every output of the request is black.
     if (parsed.black) {
-        FillBlack(&frame_);
+        FillBlack(&frame);
         std::fill(raw_frame_.samples.begin(), raw_frame_.samples.end(), 0);
     }
 
     const Rect region = capture_.ToImage(
             ToCaptureCoordinates(parsed.region, description_->active_array(), capture_.size()));
-    CaptureResult result;
-    result.frameNumber = request.frame_number;
-    result.inputBuffer.streamId = -1;
-    result.partialResult = 1;
-    std::vector<NotifyMsg> errors;
-    for (auto& output : request.outputs) {
-        const bool ok = WriteOutput(output, frame_, region, *request.settings);
-        if (!ok) {
-            NotifyMsg error;
-            error.set<NotifyMsg::Tag::error>(ErrorMsg{.frameNumber = request.frame_number,
-                                                      .errorStreamId = output.stream_id,
-                                                      .errorCode = ErrorCode::ERROR_BUFFER});
-            errors.push_back(std::move(error));
-        }
-        result.outputBuffers.push_back(ReturnBuffer(output, ok));
-    }
-    if (!errors.empty()) Notify(errors);
-
     Metadata metadata = BuildResult(*request.settings, parsed, timestamp, pipeline_depth);
     const bool searching =
             flash.ae_state == ANDROID_CONTROL_AE_STATE_CONVERGED && !capture_.ae_converged();
@@ -573,7 +588,68 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
         metadata.SetFloat(ANDROID_LENS_APERTURE, description_->aperture());
         metadata.SetFloat(ANDROID_LENS_FOCAL_LENGTH, description_->focal_length());
     }
-    SendResult(std::move(result), &metadata);
+
+    const bool still = std::any_of(request.outputs.begin(), request.outputs.end(),
+                                   [](const OutputBuffer& output) {
+                                       return output.stream.format == PixelFormat::BLOB ||
+                                              output.stream.format == PixelFormat::RAW16;
+                                   });
+    Delivery delivery = {std::move(request), &frame, region, std::move(metadata)};
+    FinishDelivery();
+    if (still) {
+        Deliver(delivery);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(lock_);
+        delivery_ = std::move(delivery);
+    }
+    changed_.notify_all();
+    frame_ = (frame_ + 1) % frames_.size();
+}
+
+void CameraDeviceSession::FinishDelivery() {
+    std::unique_lock<std::mutex> lock(lock_);
+    changed_.wait(lock, [&] { return !delivery_.has_value(); });
+}
+
+void CameraDeviceSession::RunDeliveries() {
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(lock_);
+            changed_.wait(lock, [&] { return delivery_.has_value() || no_more_deliveries_; });
+            if (!delivery_.has_value()) break;
+        }
+        // Nobody else touches it until it is reset.
+        Deliver(*delivery_);
+        {
+            std::lock_guard<std::mutex> lock(lock_);
+            delivery_.reset();
+        }
+        changed_.notify_all();
+    }
+}
+
+void CameraDeviceSession::Deliver(Delivery& delivery) {
+    PendingRequest& request = delivery.request;
+    CaptureResult result;
+    result.frameNumber = request.frame_number;
+    result.inputBuffer.streamId = -1;
+    result.partialResult = 1;
+    std::vector<NotifyMsg> errors;
+    for (auto& output : request.outputs) {
+        const bool ok = WriteOutput(output, *delivery.image, delivery.region, *request.settings);
+        if (!ok) {
+            NotifyMsg error;
+            error.set<NotifyMsg::Tag::error>(ErrorMsg{.frameNumber = request.frame_number,
+                                                      .errorStreamId = output.stream_id,
+                                                      .errorCode = ErrorCode::ERROR_BUFFER});
+            errors.push_back(std::move(error));
+        }
+        result.outputBuffers.push_back(ReturnBuffer(output, ok));
+    }
+    if (!errors.empty()) Notify(errors);
+    SendResult(std::move(result), &delivery.metadata);
 }
 
 void CameraDeviceSession::LightFlash(bool lit) {
@@ -599,14 +675,14 @@ bool CameraDeviceSession::WriteOutput(OutputBuffer& output, const I420Image& ima
         case PixelFormat::YCBCR_420_888:
             if (auto destination = buffers_->LockYuv(output.handle, size)) {
                 ok = ScaleToYuv(image, CenterCropToAspect(region, size), size, *destination,
-                                &scratch_);
+                                &scratch_, &delivery_pool_);
                 buffers_->Unlock(output.handle);
             }
             break;
         case PixelFormat::RGBA_8888:
             if (auto destination = buffers_->Lock(output.handle, size)) {
                 ok = ScaleToRgba(image, CenterCropToAspect(region, size), size, *destination,
-                                 &scratch_);
+                                 &scratch_, &delivery_pool_);
                 buffers_->Unlock(output.handle);
             }
             break;
