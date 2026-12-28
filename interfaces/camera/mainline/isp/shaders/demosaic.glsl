@@ -26,7 +26,12 @@ mediump vec3 finish(mediump vec3 c, mediump float around) {
     const mediump float grey = dot(result, vec3(0.2126, 0.7152, 0.0722));
     const mediump float colour =
             clamp((around * p.veil.w - p.veil.g) * p.fade, 0.0, 1.0);
-    return sqrt(clamp(mix(vec3(grey), result, colour), 0.0, 1.0));
+    const mediump vec3 mixed = mix(vec3(grey), result, colour);
+    // Walls and clouds are no colours, and shadows are dark enough.
+    const mediump float most = max(max(mixed.r, max(mixed.g, mixed.b)), 0.0);
+    const mediump float range = most - min(mixed.r, min(mixed.g, mixed.b));
+    const mediump float tint = clamp(4.0 * range / (most + 0.08) - 0.8, 0.0, 1.0);
+    return sqrt(clamp(mixed * (1.0 - p.depth * tint), 0.0, 1.0));
 }
 
 mediump float t[48];  // the 8x6 samples around these pixels, each read once

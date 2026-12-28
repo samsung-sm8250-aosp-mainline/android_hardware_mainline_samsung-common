@@ -143,7 +143,7 @@ struct Params {
     float fade;
     float limit;
     float ratio;
-    float unused;
+    float depth;
     float other_shot[4];
     float other_read[4];
     float ccm[3][4];
@@ -780,6 +780,7 @@ class VulkanIsp : public GpuIsp {
         }
         p.detail = static_cast<float>(job.detail);
         p.saturation = static_cast<float>(job.saturation);
+        p.depth = look.depth;
         p.sharpen = look.sharpen;
         p.smoothing = look.smoothing;
         // White stays white.

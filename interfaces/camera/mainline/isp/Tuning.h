@@ -35,6 +35,8 @@ struct Rendering {
     // 0-1, how much to smooth brightness; colour always is.
     float smoothing = 0.5f;
     float sharpen = 0.0f;
+    // How much darker colours get than grey, as a share of linear light. Only on the GPU.
+    float depth = 0.0f;
 };
 
 // The output for `linear` light, both 0-1. With x as its square root:
@@ -106,6 +108,7 @@ class Tuning {
     };
     std::vector<Readout> readouts_;
     double saturation_ = 1.0;
+    double depth_ = 0.0;
     std::array<std::vector<Zone<Plane>>, 3> lens_;
     double lens_dark_ = 1.0;
     std::array<double, 7> tone_ = Rendering().tone;

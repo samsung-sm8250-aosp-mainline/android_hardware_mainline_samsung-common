@@ -260,6 +260,32 @@ TEST_F(GpuIspTest, LensShading) {
     isp.ReleaseBuffers();
 }
 
+TEST_F(GpuIspTest, DeeperColors) {
+    const auto brightness = [&](const std::string& tuning, double red, double green) {
+        SoftIsp isp(std::nullopt, std::nullopt, Tuning::Parse(tuning));
+        isp.UseGpu(GpuIsp::Create());
+        const BayerFormat bayer = *GetBayerFormat(V4L2_PIX_FMT_SRGGB10P);
+        FillWith(V4L2_PIX_FMT_SRGGB10P, [&](int x, int y) {
+            const BayerColor color = bayer.ColorAt(x, y);
+            const bool is_green = color != BayerColor::kRed && color != BayerColor::kBlue;
+            return 64 + 959 * (color == BayerColor::kRed ? red : is_green ? green : 0.2);
+        });
+        I420Image image;
+        EXPECT_TRUE(isp.Process(format_, frame_, {}, &image));
+        EXPECT_TRUE(isp.uses_gpu());
+        const double y = image.y()[180 * image.y_stride() + 320];
+        isp.ReleaseBuffers();
+        return y - 16.0;
+    };
+    const std::string plain = "matrix 1000 15000 1 0 0 0 1 0 0 0 1\n";
+    const std::string deep = plain + "depth 0.1\n";
+    // Red, green, and what has little colour.
+    EXPECT_NEAR(brightness(deep, 0.6, 0.2) / brightness(plain, 0.6, 0.2), 0.9, 0.02);
+    EXPECT_NEAR(brightness(deep, 0.2, 0.5) / brightness(plain, 0.2, 0.5), 0.9, 0.02);
+    EXPECT_NEAR(brightness(deep, 0.21, 0.2) / brightness(plain, 0.21, 0.2), 0.99, 0.012);
+    EXPECT_NEAR(brightness(deep, 0.2, 0.2), brightness(plain, 0.2, 0.2), 1.0);
+}
+
 TEST_F(GpuIspTest, Stills) {
     Fill(V4L2_PIX_FMT_SRGGB10P);
     I420Image image;

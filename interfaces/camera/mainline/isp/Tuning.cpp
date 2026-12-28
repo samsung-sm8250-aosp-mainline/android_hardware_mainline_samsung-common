@@ -121,6 +121,8 @@ std::unique_ptr<Tuning> Tuning::Parse(const std::string& text) {
         } else if (key == "saturation" && values.size() == 1 && values[0] >= 0.0 &&
                    values[0] <= 2.0) {
             tuning->saturation_ = values[0];
+        } else if (key == "depth" && values.size() == 1 && values[0] >= 0.0 && values[0] <= 0.5) {
+            tuning->depth_ = values[0];
         } else if (key == "matrix" && values.size() == 11 && zone) {
             const auto parsed = matrix(2);
             if (parsed.empty()) return failed();
@@ -288,6 +290,8 @@ Rendering Tuning::Render(double red_gain, double blue_gain, double gain, double 
             }
         }
     }
+    // From what it looks like to linear light.
+    result.depth = static_cast<float>((1.0 - std::pow(1.0 - depth_, 2.2)) * (1.0 - dark));
     result.tone = tone_;
     for (auto& point : result.lens) point = {1.0f, 1.0f, 1.0f};
     if (!lens_[0].empty()) {

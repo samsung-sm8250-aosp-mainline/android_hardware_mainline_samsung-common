@@ -440,6 +440,7 @@ neutral, and noise reduction assumes an average sensor.
 | `lens <red\|green\|blue> <from> <to> <221 numbers>` | Gains against lens shading, 17 in each of 13 rows from the top left to the bottom right of the 4:3 field of view, for a range of colour temperatures. Modes are expected to show its whole width, and the middle of its height. |
 | `white <temperature> <red/green> <blue/green>` | What the sensor makes of white in light of this colour temperature, from cold to warm, at least two of them. |
 | `saturation <factor>` | Colour on top of the matrix, 0 to 2, 1 for none. Goes away with a lot of gain. |
+| `depth <share>` | How much darker colours look than grey of the same brightness, 0 to 0.5, 0 for not at all. Goes away with a lot of gain. Only on the GPU. |
 | `readout <height> <fps> <ms>` | Time to read all rows of modes with this height, up to this frame rate, for sensors that take longer than frame length and blanking tell. |
 | `lens_dark <exponent>` | Power of these gains that remains with a lot of gain, 0 to 1. |
 

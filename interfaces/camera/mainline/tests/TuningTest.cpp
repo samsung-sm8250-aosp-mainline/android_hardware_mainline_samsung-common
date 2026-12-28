@@ -144,6 +144,15 @@ TEST(TuningTest, Saturation) {
     EXPECT_NEAR(tuning->Render(1.5, 1.5, 16.0, 64.0).ccm[0], 1.0, 1e-9);
 }
 
+TEST(TuningTest, Depth) {
+    const auto tuning = Tuning::Parse("depth 0.05\n");
+    ASSERT_NE(tuning, nullptr);
+    // More in linear light than what it looks like.
+    EXPECT_NEAR(tuning->Render(1.5, 1.5, 1.0, 1.0).depth, 0.107, 0.001);
+    // Noise has colours as well.
+    EXPECT_FLOAT_EQ(tuning->Render(1.5, 1.5, 16.0, 64.0).depth, 0.0f);
+}
+
 TEST(TuningTest, RejectsBadFiles) {
     for (const std::string& text : {
                  std::string("whatever 1\n"),
@@ -166,6 +175,7 @@ TEST(TuningTest, RejectsBadFiles) {
                  // Longer than the frame.
                  std::string("readout 3024 30 40\n"),
                  std::string("saturation 9\n"),
+                 std::string("depth 0.9\n"),
                  // Not all colours, an unknown one, and an absurd gain.
                  Lens("red", "2000 9000", "2"),
                  Lens("pink", "2000 9000", "2"),
