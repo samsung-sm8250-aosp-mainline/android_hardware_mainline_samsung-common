@@ -365,7 +365,7 @@ TEST(SoftIspBlackLevelTest, Applied) {
     EXPECT_LT(image.y()[0], 32);
 }
 
-TEST_F(SoftIspTest, RowStatistics) {
+TEST_F(SoftIspTest, ZoneStatistics) {
     // Noise around the black level, brighter light in one corner.
     constexpr int kWidth = 1024, kHeight = 768;
     CaptureFormat format = {
@@ -391,6 +391,13 @@ TEST_F(SoftIspTest, RowStatistics) {
     I420Image image;
     ASSERT_TRUE(isp.Process(format, frame, {}, &image));
     const IspStats& stats = isp.stats();
+    ASSERT_FALSE(stats.zones.empty());
+    EXPECT_GT(stats.zone_count, static_cast<int>(stats.zones.size()));
+    for (const auto& zone : stats.zones) {
+        if (zone[1] < 0.2f) continue;
+        EXPECT_NEAR(zone[0] / zone[1], red, 0.05);
+        EXPECT_NEAR(zone[2] / zone[1], blue, 0.05);
+    }
     ASSERT_GE(stats.rows.size(), 16u);
     EXPECT_GT(stats.rows.front(), 2.0f * stats.rows.back());
 }
@@ -812,6 +819,75 @@ TEST(FlickerDetectorTest, MovementIsNoFlicker) {
         detector.Update(rows, 1'000'000'000 + i * 33'333'333ll, 30e6);
     }
     EXPECT_EQ(detector.frequency(), 120.0);
+}
+
+// White balance with a calibrated sensor.
+class WhiteBalanceTest : public ::testing::Test {
+  protected:
+    using Color = std::array<double, 3>;
+
+    // As the sensor sees something of this colour in light that makes white so.
+    static std::array<float, 3> Seen(const Color& color, double red, double blue) {
+        return {static_cast<float>(color[0] * red), static_cast<float>(color[1]),
+                static_cast<float>(color[2] * blue)};
+    }
+    // Zones of these colours, as many as the number.
+    static IspStats Scene(const std::vector<std::pair<int, Color>>& things, double red,
+                          double blue) {
+        IspStats stats = Stats(0.2);
+        for (const auto& [count, color] : things) {
+            stats.zone_count += count;
+            stats.zones.insert(stats.zones.end(), count, Seen(color, red, blue));
+        }
+        return stats;
+    }
+    // Red and blue gains for a scene, after a while.
+    std::array<double, 2> Gains(const IspStats& stats) {
+        for (int i = 0; i < 120; ++i) {
+            now_ns_ += 33'333'333;
+            isp_3a_.BeginFrame(now_ns_, now_ns_);
+            isp_3a_.Update(stats);
+        }
+        return {isp_3a_.params().red_gain, isp_3a_.params().blue_gain};
+    }
+
+    const std::unique_ptr<const Tuning> tuning_ = Tuning::Parse(
+            "white 7500 0.415 0.7036\nwhite 6500 0.445 0.685\n"
+            "white 5000 0.505 0.5628\nwhite 4000 0.5904 0.4471\n"
+            "white 2850 0.7871 0.351\nwhite 2300 0.9266 0.3201\n");
+    Isp3A isp_3a_{nullptr, Isp3A::kTargetLuminance, tuning_.get()};
+    int64_t now_ns_ = 1'000'000'000;
+};
+
+TEST_F(WhiteBalanceTest, FindsWhite) {
+    for (const auto& [red, blue] : std::vector<std::pair<double, double>>{
+                 {0.445, 0.685}, {0.505, 0.5628}, {0.5904, 0.4471}, {0.7871, 0.351}}) {
+        const auto gains =
+                Gains(Scene({{400, {0.3, 0.3, 0.3}}, {300, {0.1, 0.1, 0.1}}}, red, blue));
+        EXPECT_NEAR(gains[0] * red, 1.0, 0.02);
+        EXPECT_NEAR(gains[1] * blue, 1.0, 0.02);
+    }
+}
+
+TEST_F(WhiteBalanceTest, ColorsDoNotTintTheRest) {
+    const Color green = {0.06, 0.2, 0.05}, purple = {0.25, 0.08, 0.28};
+    for (const Color& color : {green, purple}) {
+        // Something colourful in front of a bit of grey.
+        const auto gains = Gains(Scene({{850, color}, {150, {0.2, 0.2, 0.2}}}, 0.505, 0.5628));
+        EXPECT_NEAR(gains[0] * 0.505, 1.0, 0.04);
+        EXPECT_NEAR(gains[1] * 0.5628, 1.0, 0.04);
+        // Nothing else at all: stays as it was.
+        const auto after = Gains(Scene({{1000, color}}, 0.505, 0.5628));
+        EXPECT_NEAR(after[0], gains[0], 0.03);
+        EXPECT_NEAR(after[1], gains[1], 0.03);
+    }
+}
+
+TEST_F(WhiteBalanceTest, StaysAtTheColorsOfLight) {
+    // Orange all over: no lamp is like that.
+    const auto gains = Gains(Scene({{1000, {0.5, 0.2, 0.04}}}, 0.505, 0.5628));
+    EXPECT_GT(gains[0], 1.0 / 0.93);
+    EXPECT_LT(gains[1], 1.0 / 0.31);
 }
 
 TEST(Isp3AWithoutSensorTest, DigitalGainOnly) {

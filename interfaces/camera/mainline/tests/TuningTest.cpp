@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cmath>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -96,6 +97,28 @@ TEST(TuningTest, Noise) {
     EXPECT_LT(dark.sharpen, bright.sharpen);
 }
 
+TEST(TuningTest, White) {
+    EXPECT_FALSE(Tuning::Parse("")->has_white());
+    const auto tuning =
+            Tuning::Parse("white 10000 0.4 0.8\nwhite 5000 0.5 0.6\nwhite 2500 0.9 0.3\n");
+    ASSERT_NE(tuning, nullptr);
+    ASSERT_TRUE(tuning->has_white());
+    EXPECT_NEAR(std::exp(tuning->Light(5000.0)[0]), 0.5, 1e-9);
+    EXPECT_NEAR(std::exp(tuning->Light(20000.0)[1]), 0.8, 1e-9);
+    auto match = tuning->NearestLight(std::log(0.5), std::log(0.6));
+    EXPECT_NEAR(match.temperature, 5000.0, 1.0);
+    EXPECT_NEAR(match.green, 0.0, 1e-9);
+    // Less of red and blue than any light.
+    match = tuning->NearestLight(std::log(0.4), std::log(0.48));
+    EXPECT_GT(match.green, 0.1);
+    match = tuning->NearestLight(std::log(0.65), std::log(0.75));
+    EXPECT_LT(match.green, -0.1);
+    // The tint stays.
+    const auto limited = tuning->Limit(std::log(0.9), std::log(0.27), 5000.0, 10000.0);
+    EXPECT_NEAR(limited[0], std::log(0.5), 0.05);
+    EXPECT_LT(limited[1], std::log(0.6) - 0.05);
+}
+
 TEST(TuningTest, Readout) {
     const auto tuning =
             Tuning::Parse("readout 3024 30 27\nreadout 2268 30 21\nreadout 2268 60 9\n");
@@ -123,6 +146,9 @@ TEST(TuningTest, RejectsBadFiles) {
                  std::string("tone 1.5 0 0 0 0 0 0\n"),
                  std::string("tone 3 -2 0 0 0 0 0\n"),
                  std::string("tone -1 0 0 0 -2 0 0\n"),
+                 // Not from cold to warm, no colour.
+                 std::string("white 3000 0.8 0.4\nwhite 5000 0.5 0.6\n"),
+                 std::string("white 3000 0 0.4\n"),
                  // Longer than the frame.
                  std::string("readout 3024 30 40\n"),
                  // Not all colours, an unknown one, and an absurd gain.

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <optional>
@@ -17,7 +18,9 @@
 namespace aidl::android::hardware::camera::mainline {
 
 // Auto exposure and white balance for the software ISP, from its statistics:
-//   AWB: gray world over unclipped blocks, clamped to the illuminant locus.
+//   AWB: the mean of what may be white, i.e. has about the colour of a real
+//        light according to the calibration. Without one: gray world over
+//        unclipped blocks, clamped to the illuminant locus.
 //   AE:  brings the center-weighted luminance to the target, protecting
 //        highlights, with the sensor's exposure time first (V4L2_CID_EXPOSURE,
 //        within the current frame length, so the frame rate stays), then its
@@ -99,6 +102,8 @@ class Isp3A {
 
     void UpdateExposure(const IspStats& stats, double seconds);
     void UpdateWhiteBalance(const IspStats& stats, double seconds);
+    // The colour of the light as (red, blue) gains, and how sure that is, 0-1.
+    std::optional<std::array<double, 3>> FindWhite(const IspStats& stats) const;
     // Tells the sensor to expose for `total_`.
     void Program(int64_t now_ns);
     // The exposure time for `total` when frames allow for `maximum` lines.

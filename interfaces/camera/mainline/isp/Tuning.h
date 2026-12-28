@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace aidl::android::hardware::camera::mainline {
@@ -53,6 +54,19 @@ class Tuning {
     // 0 when the length of its frames and of their blanking tell.
     double ReadoutMs(int height, double fps) const;
 
+    // How the sensor sees white in the light of the sun and of lamps: the
+    // logarithms of red / green and of blue / green.
+    using Chromaticity = std::array<double, 2>;
+    struct LightMatch {
+        double temperature;  // Kelvin, of the nearest light
+        double green;        // distance from it; negative when purple
+    };
+    bool has_white() const { return white_.size() > 1; }
+    // Only with has_white().
+    Chromaticity Light(double temperature) const;
+    LightMatch NearestLight(double red, double blue) const;
+    // Brings a colour back to those of light from `coldest` down to `warmest`.
+    Chromaticity Limit(double red, double blue, double warmest, double coldest) const;
     // The black level at 10 bit, or `fallback` when not known.
     double BlackLevel(double gain, double fallback) const;
     // `red_gain` and `blue_gain` are those of the white balance, `gain` is the
@@ -83,6 +97,8 @@ class Tuning {
     // By colour temperature; interpolated in between.
     std::vector<Zone<Matrix>> matrices_;
     std::vector<Matrix> dark_matrix_;  // none or one
+    // The same as (1e6 / Kelvin, Chromaticity), from the coldest light.
+    std::vector<std::pair<double, Chromaticity>> white_;
     struct Readout {
         int height;
         double fps;

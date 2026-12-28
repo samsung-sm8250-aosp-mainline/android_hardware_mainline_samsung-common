@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <vector>
 
 #include <android-base/logging.h>
 
@@ -31,6 +32,22 @@ constexpr double kAwbInterval = 0.03;
 // Changes of the gains, as logarithms, for AWB to start moving and to stop.
 constexpr double kAwbStart = 0.025;
 constexpr double kAwbStop = 0.006;
+// Distance from the colours of real lights, as logarithms, at which something is
+// probably not white: many lamps are a little green, few are purple.
+constexpr double kGreenSigma = 0.10;
+constexpr double kPurpleSigma = 0.055;
+constexpr double kMaxSigmas = 2.5;
+// Share of the image that has to look white to be half sure.
+constexpr double kHalfSure = 0.02;
+// Without anything white, or in the first frame.
+constexpr double kDefaultTemperature = 4500.0;
+// Colder and warmer light is not made up for entirely.
+constexpr double kMinTemperature = 2500.0;
+constexpr double kMaxTemperature = 10000.0;
+// Exposure in seconds, times gain, that indoor scenes need more of, and that of
+// daylight.
+constexpr double kIndoorExposure = 1.0 / 250.0;
+constexpr double kOutdoorExposure = 1.0 / 1200.0;
 
 // How fast AE approaches the target, as a time constant; and when the user waits
 // for it.
@@ -371,24 +388,90 @@ void Isp3A::UpdateExposure(const IspStats& stats, double seconds) {
     converged_ = std::abs(off) < kAeStart;
 }
 
-void Isp3A::UpdateWhiteBalance(const IspStats& stats, double seconds) {
-    const bool filtered =
-            stats.awb_red > kTiny && stats.awb_blue > kTiny && stats.awb_green > kTiny;
-    const double mean_red = filtered ? stats.awb_red : stats.red;
-    const double mean_green = filtered ? stats.awb_green : stats.green;
-    const double mean_blue = filtered ? stats.awb_blue : stats.blue;
-    if (stats.saturated > 0.2 || mean_red <= kTiny || mean_blue <= kTiny || mean_green <= kTiny) {
-        return;
+std::optional<std::array<double, 3>> Isp3A::FindWhite(const IspStats& stats) const {
+    if (stats.zone_count <= 0) return std::nullopt;
+    // White things are among the brighter ones.
+    std::vector<float> levels;
+    levels.reserve(stats.zones.size());
+    for (const auto& zone : stats.zones) levels.push_back(zone[1]);
+    double bright = 0.0;
+    if (!levels.empty()) {
+        const auto nth = levels.begin() + static_cast<ptrdiff_t>(levels.size() * 9 / 10);
+        std::nth_element(levels.begin(), nth, levels.end());
+        bright = *nth;
     }
-    double red = std::clamp(mean_green / mean_red, kMinWhiteBalanceGain, kMaxWhiteBalanceGain);
-    double blue = std::clamp(mean_green / mean_blue, kMinWhiteBalanceGain, kMaxWhiteBalanceGain);
-    // Keep the estimate on the illuminant locus, preserving the product.
-    if (red / blue > kMaxGainRatio) {
-        red = std::sqrt(kMaxGainRatio * red * blue);
-        blue = red / kMaxGainRatio;
-    } else if (red / blue < kMinGainRatio) {
-        red = std::sqrt(kMinGainRatio * red * blue);
-        blue = red / kMinGainRatio;
+
+    // Outside at daytime there is only daylight, and it is much brighter than
+    // anything else.
+    double outdoors = 0.0;
+    if (line_ns_ > 0.0 && stats.green > kTiny) {
+        const double exposure = sensitivity() * line_ns_ * 1e-9 * 0.18 / stats.green;
+        outdoors = std::clamp(
+                std::log(exposure / kIndoorExposure) / std::log(kOutdoorExposure / kIndoorExposure),
+                0.0, 1.0);
+    }
+    const double usual = 220.0 + (180.0 - 220.0) * outdoors;  // 1e6 / K
+    const double spread = 120.0 + (45.0 - 120.0) * outdoors;
+
+    double sum = 0.0;
+    double red = 0.0;
+    double blue = 0.0;
+    for (const auto& zone : stats.zones) {
+        if (zone[0] <= 0.0f || zone[1] <= 0.0f || zone[2] <= 0.0f) continue;
+        const double r = std::log(zone[0] / zone[1]);
+        const double b = std::log(zone[2] / zone[1]);
+        const auto light = tuning_->NearestLight(r, b);
+        const double sigmas = light.green / (light.green > 0.0 ? kGreenSigma : kPurpleSigma);
+        if (std::abs(sigmas) > kMaxSigmas) continue;
+        const double unusual = (1e6 / light.temperature - usual) / spread;
+        const double weight = std::exp(-0.5 * (sigmas * sigmas + unusual * unusual)) *
+                              std::min(zone[1] / bright, 1.0);
+        sum += weight;
+        red += weight * r;
+        blue += weight * b;
+    }
+    if (sum <= 0.0) return std::nullopt;
+    const double share = sum / stats.zone_count;
+    const auto white = tuning_->Limit(red / sum, blue / sum, kMinTemperature, kMaxTemperature);
+    return std::array<double, 3>{std::exp(-white[0]), std::exp(-white[1]),
+                                 share / (share + kHalfSure)};
+}
+
+void Isp3A::UpdateWhiteBalance(const IspStats& stats, double seconds) {
+    double red = 0.0;
+    double blue = 0.0;
+    double sure = 1.0;
+    if (tuning_ != nullptr && tuning_->has_white()) {
+        if (!awb_started_) {
+            const auto usual = tuning_->Light(kDefaultTemperature);
+            params_.red_gain = std::exp(-usual[0]);
+            params_.blue_gain = std::exp(-usual[1]);
+        }
+        const auto white = FindWhite(stats);
+        if (!white.has_value()) return;
+        red = (*white)[0];
+        blue = (*white)[1];
+        sure = (*white)[2];
+    } else {
+        const bool filtered =
+                stats.awb_red > kTiny && stats.awb_blue > kTiny && stats.awb_green > kTiny;
+        const double mean_red = filtered ? stats.awb_red : stats.red;
+        const double mean_green = filtered ? stats.awb_green : stats.green;
+        const double mean_blue = filtered ? stats.awb_blue : stats.blue;
+        if (stats.saturated > 0.2 || mean_red <= kTiny || mean_blue <= kTiny ||
+            mean_green <= kTiny) {
+            return;
+        }
+        red = std::clamp(mean_green / mean_red, kMinWhiteBalanceGain, kMaxWhiteBalanceGain);
+        blue = std::clamp(mean_green / mean_blue, kMinWhiteBalanceGain, kMaxWhiteBalanceGain);
+        // Keep the estimate on the illuminant locus, preserving the product.
+        if (red / blue > kMaxGainRatio) {
+            red = std::sqrt(kMaxGainRatio * red * blue);
+            blue = red / kMaxGainRatio;
+        } else if (red / blue < kMinGainRatio) {
+            red = std::sqrt(kMinGainRatio * red * blue);
+            blue = red / kMinGainRatio;
+        }
     }
     const double red_off = std::log(red / params_.red_gain);
     const double blue_off = std::log(blue / params_.blue_gain);
@@ -398,8 +481,8 @@ void Isp3A::UpdateWhiteBalance(const IspStats& stats, double seconds) {
     // The first estimate is taken as it is.
     const double speed = awb_started_ ? Approach(seconds, kAwbSeconds) : 1.0;
     if (awb_moving_) {
-        params_.red_gain *= std::exp(red_off * speed);
-        params_.blue_gain *= std::exp(blue_off * speed);
+        params_.red_gain *= std::exp(red_off * speed * sure);
+        params_.blue_gain *= std::exp(blue_off * speed * sure);
     }
     awb_started_ = started_ || ae_lock_ || line_ns_ <= 0.0;
 }

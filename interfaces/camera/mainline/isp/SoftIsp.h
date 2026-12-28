@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -41,7 +42,12 @@ struct IspStats {
     // Contrast of the details in IspOptions::focus, for AF; does not depend on
     // the brightness, nor much on noise.
     double sharpness = 0.0;
-    // Mean of green for rows all over the height, without lens correction.
+    // Means of red, green and blue all over the image, with the lens corrected,
+    // without those that are clipped or mostly noise, and how many there would be
+    // with them.
+    std::vector<std::array<float, 3>> zones = {};
+    int zone_count = 0;
+    // Mean of green for rows all over the height; without lens correction.
     std::vector<float> rows = {};
 };
 
@@ -166,6 +172,10 @@ class SoftIsp {
     };
 
     void GatherStats(const Source& source, const IspOptions& options);
+    // Fills the statistics of zones. `zone` gives the sums of red, green and blue
+    // of one, or null.
+    void MeasureZones(const Source& source, int columns, int rows,
+                      const std::function<const double*(int)>& zone);
     double MeasureSharpness(const Source& source, const Rect& region);
     bool SubmitToGpu(const Source& source, const CapturedFrame::Plane& plane,
                      const IspParams& params, const IspOptions& options, bool half, double scale);

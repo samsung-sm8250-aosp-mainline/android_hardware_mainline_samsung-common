@@ -320,8 +320,11 @@ and sharpening. Lens shading remains uncorrected on the CPU. Statistics of
 every frame (mean per colour, clipped samples, block luminance histogram)
 drive:
 
-* auto white balance: gray world over unclipped blocks, clamped to the
-  illuminant locus, smoothed;
+* auto white balance: with `white` in the `tuning`, the mean of those parts of
+  the image that have about the colour of a real light, so that a green or
+  purple thing does not count. The brightness tells daylight from lamps. Without
+  anything white the last result stays. Otherwise gray world over unclipped
+  blocks, clamped to the illuminant locus. Both are smoothed;
 * auto exposure: towards the configured center-weighted luminance, or that of
   the AE region, with highlight protection (which leaves at least half of the
   target, and does not apply to an AE region), with the sensor's
@@ -403,6 +406,7 @@ neutral, and noise reduction assumes an average sensor.
 | `matrix_dark <9 numbers>` | The same with a lot of gain: takes over between 8x and 16x. |
 | `tone <7 numbers>` | Tone curve. With `x` as the square root of linear light, it is `(t0 x + t1 x^2 + t2 x^3 + t3 x^4) / (1 + t4 x + t5 x^2 + t6 x^3)`. |
 | `lens <red\|green\|blue> <from> <to> <221 numbers>` | Gains against lens shading, 17 in each of 13 rows from the top left to the bottom right of the 4:3 field of view, for a range of colour temperatures. Modes are expected to show its whole width, and the middle of its height. |
+| `white <temperature> <red/green> <blue/green>` | What the sensor makes of white in light of this colour temperature, from cold to warm, at least two of them. |
 | `readout <height> <fps> <ms>` | Time to read all rows of modes with this height, up to this frame rate, for sensors that take longer than frame length and blanking tell. |
 | `lens_dark <exponent>` | Power of these gains that remains with a lot of gain, 0 to 1. |
 

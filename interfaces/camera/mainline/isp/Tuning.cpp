@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 
 #include <android-base/file.h>
@@ -108,6 +109,12 @@ std::unique_ptr<Tuning> Tuning::Parse(const std::string& text) {
             tuning->noise_read_ = values[1];
             tuning->noise_floor_ = values[2];
             tuning->noise_width_ = values[3];
+        } else if (key == "white" && values.size() == 3 && values[0] >= 1000.0 && values[1] > 0.0 &&
+                   values[2] > 0.0) {
+            const double mired = 1e6 / values[0];
+            auto& white = tuning->white_;
+            if (!white.empty() && white.back().first >= mired) return failed();
+            white.push_back({mired, {std::log(values[1]), std::log(values[2])}});
         } else if (key == "readout" && values.size() == 3 && values[0] >= 1.0 && values[1] > 0.0 &&
                    values[2] > 0.0 && values[2] * values[1] <= 1000.0) {
             tuning->readouts_.push_back({static_cast<int>(values[0]), values[1], values[2]});
@@ -193,6 +200,46 @@ double Tuning::ReadoutMs(int height, double fps) const {
     return best != nullptr ? best->ms : 0.0;
 }
 
+Tuning::Chromaticity Tuning::Light(double temperature) const {
+    const double mired = std::clamp(1e6 / temperature, white_.front().first, white_.back().first);
+    size_t next = 1;
+    while (next + 1 < white_.size() && white_[next].first < mired) ++next;
+    const auto& [from, cold] = white_[next - 1];
+    const auto& [to, warm] = white_[next];
+    const double share = Ramp(mired, from, to);
+    return {cold[0] + (warm[0] - cold[0]) * share, cold[1] + (warm[1] - cold[1]) * share};
+}
+
+Tuning::LightMatch Tuning::NearestLight(double red, double blue) const {
+    LightMatch result = {white_.front().first, 0.0};
+    // Squared.
+    double nearest = std::numeric_limits<double>::max();
+    for (size_t i = 1; i < white_.size(); ++i) {
+        const auto& [from, cold] = white_[i - 1];
+        const auto& [to, warm] = white_[i];
+        const double dx = warm[0] - cold[0];
+        const double dy = warm[1] - cold[1];
+        const double length = std::max(dx * dx + dy * dy, 1e-9);
+        const double share =
+                std::clamp(((red - cold[0]) * dx + (blue - cold[1]) * dy) / length, 0.0, 1.0);
+        const double x = red - cold[0] - share * dx;
+        const double y = blue - cold[1] - share * dy;
+        const double distance = x * x + y * y;
+        if (distance >= nearest) continue;
+        nearest = distance;
+        // Less red and blue is more green.
+        result = {from + (to - from) * share, x + y < 0.0 ? 1.0 : -1.0};
+    }
+    return {1e6 / result.temperature, std::sqrt(nearest) * result.green};
+}
+
+Tuning::Chromaticity Tuning::Limit(double red, double blue, double warmest, double coldest) const {
+    const LightMatch match = NearestLight(red, blue);
+    const Chromaticity on = Light(match.temperature);
+    const Chromaticity to = Light(std::clamp(match.temperature, warmest, coldest));
+    return {red + to[0] - on[0], blue + to[1] - on[1]};
+}
+
 template <typename T>
 T Tuning::Mix(const std::vector<Zone<T>>& zones, double temperature) {
     size_t next = 0;
@@ -213,7 +260,9 @@ T Tuning::Mix(const std::vector<Zone<T>>& zones, double temperature) {
 Rendering Tuning::Render(double red_gain, double blue_gain, double gain, double total_gain,
                          int frame_width) const {
     Rendering result;
-    const double temperature = ColorTemperature(red_gain, blue_gain);
+    const double temperature =
+            has_white() ? NearestLight(-std::log(red_gain), -std::log(blue_gain)).temperature
+                        : ColorTemperature(red_gain, blue_gain);
     const double dark = Ramp(total_gain, kBrightGain, kDarkGain);
     if (!matrices_.empty()) {
         result.ccm = Mix(matrices_, temperature);

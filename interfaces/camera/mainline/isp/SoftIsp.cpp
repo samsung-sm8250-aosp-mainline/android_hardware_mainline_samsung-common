@@ -27,6 +27,14 @@ constexpr int kHistogramBins = 64;
 // Blocks outside this linear range do not vote for white balance.
 constexpr double kAwbMin = 0.01;
 constexpr double kAwbMax = 0.90;
+// Blocks per zone, each way.
+constexpr int kZoneBlocks = 8;
+// Clipped samples a zone may have.
+constexpr int kMaxZoneClipped = 3;
+// Zones with less green light than this, or than this many times the noise, say
+// nothing about the colour of white.
+constexpr double kZoneMin = 0.003;
+constexpr double kZoneMinNoise = 5.0;
 // Of the time between two frames, for the GPU. The rest is for the copies.
 constexpr double kGpuShare = 0.8;
 // Down to this scale the edges are cut off instead, on the GPU: that is faster,
@@ -509,6 +517,16 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
     const int block_rows = ChunkCount(source.height, step);
     const int chunks = ChunkCount(block_rows, kChunkBlocks);
     std::vector<Sums> partial(chunks);
+    // Whole ones only.
+    static_assert(kChunkBlocks % kZoneBlocks == 0);
+    struct Zone {
+        // Red, green, blue.
+        double colors[3] = {};
+        int clipped = 0;
+    };
+    const int zone_columns = source.width / step / kZoneBlocks;
+    const int zone_rows = source.height / step / kZoneBlocks;
+    std::vector<Zone> zones(static_cast<size_t>(zone_columns) * zone_rows);
     stats_.rows.assign(block_rows, 0.0f);
 
     pool_->Run(chunks, [&](int chunk) {
@@ -519,12 +537,18 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
             const uint8_t* top = source.data + static_cast<size_t>(y) * source.stride;
             const uint8_t* bottom = top + source.stride;
             const double cy = std::abs(y + 1 - view.y - view.height / 2.0) / (view.height / 2.0);
+            const int zone_row = block_row / kZoneBlocks;
             double green = 0.0;
             for (int x = 0; x < source.width; x += step) {
                 const int values[4] = {SampleAt(bayer, top, x), SampleAt(bayer, top, x + 1),
                                        SampleAt(bayer, bottom, x), SampleAt(bayer, bottom, x + 1)};
                 double block = 0.0;
                 bool awb = true;
+                const int zone_column = x / step / kZoneBlocks;
+                Zone* const zone =
+                        zone_column < zone_columns && zone_row < zone_rows
+                                ? &zones[static_cast<size_t>(zone_row) * zone_columns + zone_column]
+                                : nullptr;
                 for (int i = 0; i < 4; ++i) {
                     const double value = std::max(values[i] - black, 0.0);
                     sums.colors[static_cast<int>(bayer.pattern[i])] += value;
@@ -532,9 +556,13 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
                     const double linear = value / range;
                     block += linear / 4.0;
                     awb = awb && linear >= kAwbMin && linear <= kAwbMax;
-                    if (bayer.pattern[i] == BayerColor::kGreenRed ||
-                        bayer.pattern[i] == BayerColor::kGreenBlue) {
-                        green += value;
+                    // Red, green, blue. The noise has to cancel itself out, so
+                    // what is below the black level counts as well.
+                    const int channel = (static_cast<int>(bayer.pattern[i]) + 1) / 2;
+                    if (channel == 1) green += value;
+                    if (zone != nullptr) {
+                        zone->colors[channel] += values[i] - black;
+                        zone->clipped += values[i] >= clipped;
                     }
                 }
                 ++sums.blocks;
@@ -588,6 +616,9 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
         total.weights += sums.weights;
     }
     if (total.blocks == 0) return;
+    MeasureZones(source, zone_columns, zone_rows, [&](int i) {
+        return zones[i].clipped <= kMaxZoneClipped ? zones[i].colors : nullptr;
+    });
 
     const auto mean = [&](const double* colors, uint64_t blocks, double* red, double* green,
                           double* blue) {
@@ -622,6 +653,46 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
             }
         }
     }
+}
+
+void SoftIsp::MeasureZones(const Source& source, int columns, int rows,
+                           const std::function<const double*(int)>& zone) {
+    const double range = source.white - source.black;
+    const double unit = std::exp2(source.bayer.bits - 10);
+    // To the mean of a colour with one sample per block, 0-1.
+    const double scale = 1.0 / (kZoneBlocks * kZoneBlocks * range);
+    for (int row = 0; row < rows; ++row) {
+        // As in the shaders: the table covers 4:3, of which modes show all of the
+        // width.
+        const double y = std::clamp(
+                0.5 + ((row + 0.5) / rows - 0.5) * source.height / (0.75 * source.width), 0.0, 1.0);
+        const double v = y * (Rendering::kLensHeight - 1);
+        const int top = std::min(static_cast<int>(v), Rendering::kLensHeight - 2);
+        for (int column = 0; column < columns; ++column) {
+            const double* const colors = zone(row * columns + column);
+            if (colors == nullptr) continue;
+            const double u = (column + 0.5) / columns * (Rendering::kLensWidth - 1);
+            const int left = std::min(static_cast<int>(u), Rendering::kLensWidth - 2);
+            std::array<float, 3> mean;
+            for (int i = 0; i < 3; ++i) {
+                const auto at = [&](int dx, int dy) -> double {
+                    return rendering_.lens[(top + dy) * Rendering::kLensWidth + left + dx][i];
+                };
+                const double a = at(0, 0) + (at(1, 0) - at(0, 0)) * (u - left);
+                const double b = at(0, 1) + (at(1, 1) - at(0, 1)) * (u - left);
+                // Two of the four samples of a block are green.
+                mean[i] = static_cast<float>((a + (b - a) * (v - top)) * colors[i] * scale /
+                                             (i == 1 ? 2.0 : 1.0));
+            }
+            const double green = colors[1] * scale / 2.0;
+            const double level = std::max(green, 0.0) * range / unit;
+            const double noise = std::sqrt((rendering_.noise_shot * level + rendering_.noise_read) /
+                                           (2.0 * kZoneBlocks * kZoneBlocks)) *
+                                 unit / range;
+            if (green > std::max(kZoneMin, kZoneMinNoise * noise)) stats_.zones.push_back(mean);
+        }
+    }
+    stats_.zone_count = columns * rows;
 }
 
 template <typename T>
