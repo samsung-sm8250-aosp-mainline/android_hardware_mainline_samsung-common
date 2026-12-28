@@ -363,6 +363,9 @@ before it, unless it needs another capture mode.
   to 3% are cut off at each edge. That is faster than scaling, and sharper.
 * A mode may be enlarged by up to 25% per side for an output that no mode is
   large and fast enough for, e.g. 3264x1836 at 60 fps to 3840x2160.
+  Standard sizes that are too large for every mode, but not by more than that,
+  are offered for video too, e.g. 3840x2160 with a sensor of 3264x2448. Photos
+  stay at what the sensor has.
 * The GPU slows down whenever it waits for a frame, and then misses the next
   one. `gpu_devfreq` keeps it at its highest clock while the camera streams.
 * The service needs access to the GPU (`gpu_device`), and to `min_freq` for

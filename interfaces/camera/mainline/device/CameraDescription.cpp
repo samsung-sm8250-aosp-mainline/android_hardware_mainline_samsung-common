@@ -295,6 +295,7 @@ void CameraDescription::BuildCharacteristics() {
     if (candidate_.advertise_rgb) formats.push_back(PixelFormat::RGBA_8888);
     for (const auto& output : planner_.OutputSizes()) {
         for (const PixelFormat format : formats) {
+            if (output.enlarged && format == PixelFormat::BLOB) continue;
             const auto f = static_cast<int32_t>(format);
             configurations.insert(configurations.end(),
                                   {f, output.size.width, output.size.height,
@@ -503,7 +504,9 @@ std::optional<CaptureMode> CameraDescription::PlanStreams(const device::StreamCo
         }
 
         const Size size = {stream.width, stream.height};
-        if (stream.format != PixelFormat::RAW16 && !planner_.IsOutputSize(size)) {
+        if (stream.format != PixelFormat::RAW16 &&
+            (!planner_.IsOutputSize(size) ||
+             (stream.format == PixelFormat::BLOB && planner_.IsEnlarged(size)))) {
             *why = what + ": unsupported size";
             return std::nullopt;
         }

@@ -102,6 +102,30 @@ TEST(StreamPlannerTest, EnlargesForFrameRate) {
     EXPECT_EQ(StreamPlanner(WideSensor()).Plan({{3840, 2160}}, 60)->size, (Size{3840, 2160}));
 }
 
+TEST(StreamPlannerTest, EnlargesToStandardSize) {
+    const std::vector<FormatDescription> formats = {
+            Format(V4L2_PIX_FMT_SGRBG10P,
+                   {Frame(3264, 2448, {{1, 30}, {1, 15}}), Frame(1632, 1224, {{1, 30}, {1, 15}})})};
+    StreamPlanner planner(formats, /*gpu=*/true);
+    EXPECT_TRUE(planner.IsOutputSize({3840, 2160}));
+    EXPECT_TRUE(planner.IsEnlarged({3840, 2160}));
+    EXPECT_FALSE(planner.IsEnlarged({3264, 2448}));
+    EXPECT_FALSE(planner.IsEnlarged({1920, 1080}));
+    EXPECT_EQ(planner.MaxSize(), (Size{3264, 2448}));
+    for (const int32_t fps : {15, 24, 30}) {
+        const auto mode = planner.Plan({{1632, 1224}, {3840, 2160}}, fps);
+        ASSERT_TRUE(mode.has_value());
+        EXPECT_EQ(mode->size, (Size{3264, 2448}));
+    }
+    EXPECT_EQ(planner.Plan({{1280, 720}})->size, (Size{1632, 1224}));
+
+    // Neither on the CPU, nor from a much smaller mode.
+    EXPECT_FALSE(StreamPlanner(formats).IsOutputSize({3840, 2160}));
+    StreamPlanner small({Format(V4L2_PIX_FMT_SGRBG10P, {Frame(2592, 1944, {{1, 30}})})},
+                        /*gpu=*/true);
+    EXPECT_FALSE(small.IsOutputSize({3840, 2160}));
+}
+
 TEST(StreamPlannerTest, OutputDurationIsFastestContainingMode) {
     StreamPlanner planner(Webcam());
     for (const auto& output : planner.OutputSizes()) {

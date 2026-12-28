@@ -46,6 +46,9 @@ struct CaptureMode {
 struct OutputSize {
     Size size;
     int64_t min_frame_duration_ns = 0;
+    // Larger than every capture size: for video only, a photo would pretend to
+    // have details that it has not.
+    bool enlarged = false;
 };
 
 // Decides which output sizes a camera offers, and which capture mode feeds a
@@ -57,8 +60,9 @@ struct OutputSize {
 class StreamPlanner {
   public:
     static constexpr int32_t kDefaultFrameRate = 30;
-    // How much larger than the capture size an output may be for the sake of a
-    // higher frame rate, e.g. 3840x2160 at 60 fps from 3264x1836.
+    // How much larger than the capture size an output may be: for the sake of a
+    // higher frame rate, e.g. 3840x2160 at 60 fps from 3264x1836, or for a
+    // standard size that the sensor has no mode for.
     static constexpr double kMaxEnlargement = 1.25;
 
     // `gpu`: raw frames are processed on the GPU, which is fast enough for
@@ -68,6 +72,8 @@ class StreamPlanner {
     // Largest first.
     const std::vector<OutputSize>& OutputSizes() const { return output_sizes_; }
     bool IsOutputSize(const Size& size) const;
+    // Whether `size` is offered, but not for photos.
+    bool IsEnlarged(const Size& size) const;
     // The capture size with the full field of view. That is the largest one,
     // but the raw modes of a sensor all span its width, so there the tallest
     // shape comes first: 3264x2448 shows more than 3840x2160.

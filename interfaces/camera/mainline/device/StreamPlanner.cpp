@@ -93,7 +93,11 @@ StreamPlanner::StreamPlanner(const std::vector<FormatDescription>& formats, bool
     std::vector<Size> sizes;
     for (const auto& mode : modes_) sizes.push_back(mode.size);
     for (const auto& standard : kStandardSizes) {
-        if (largest.Contains(standard)) sizes.push_back(standard);
+        if (largest.Contains(standard) ||
+            std::any_of(modes_.begin(), modes_.end(),
+                        [&](const CaptureMode& mode) { return Enlarges(mode, standard); })) {
+            sizes.push_back(standard);
+        }
     }
     for (const auto& size : sizes) {
         if (IsOutputSize(size)) continue;
@@ -107,7 +111,10 @@ StreamPlanner::StreamPlanner(const std::vector<FormatDescription>& formats, bool
         const int64_t floor = size.Area() > (gpu_ ? kLargeAreaGpu : kLargeArea)
                                       ? kMinLargeFrameDurationNs
                                       : kMinFrameDurationNs;
-        output_sizes_.push_back({size, std::max(best, floor)});
+        const bool contained =
+                std::any_of(modes_.begin(), modes_.end(),
+                            [&](const CaptureMode& mode) { return mode.size.Contains(size); });
+        output_sizes_.push_back({size, std::max(best, floor), !contained});
     }
     std::sort(output_sizes_.begin(), output_sizes_.end(),
               [](const OutputSize& a, const OutputSize& b) {
@@ -119,6 +126,12 @@ StreamPlanner::StreamPlanner(const std::vector<FormatDescription>& formats, bool
 bool StreamPlanner::IsOutputSize(const Size& size) const {
     return std::any_of(output_sizes_.begin(), output_sizes_.end(),
                        [&](const OutputSize& output) { return output.size == size; });
+}
+
+bool StreamPlanner::IsEnlarged(const Size& size) const {
+    return std::any_of(output_sizes_.begin(), output_sizes_.end(), [&](const OutputSize& output) {
+        return output.size == size && output.enlarged;
+    });
 }
 
 std::vector<int32_t> StreamPlanner::FrameRates() const {
@@ -179,12 +192,14 @@ std::optional<CaptureMode> StreamPlanner::Plan(const std::vector<Size>& outputs,
                                mode.emulated, mode.fourcc);
     };
 
+    // Not to avoid a mode that is just slightly too slow.
+    const bool enlarge = fps > kDefaultFrameRate ||
+                         std::none_of(modes_.begin(), modes_.end(), [&](const CaptureMode& mode) {
+                             return mode.size.Contains(needed);
+                         });
     const CaptureMode* best = nullptr;
     for (const auto& mode : modes_) {
-        if (!mode.size.Contains(needed) &&
-            !(fps > kDefaultFrameRate && Enlarges(mode, needed))) {
-            continue;
-        }
+        if (!mode.size.Contains(needed) && !(enlarge && Enlarges(mode, needed))) continue;
         if (best == nullptr || score(mode) < score(*best)) best = &mode;
     }
     if (best == nullptr) return std::nullopt;
