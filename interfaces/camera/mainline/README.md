@@ -220,8 +220,9 @@ Everything is derived from what the capture node offers:
   session: the fastest up to 30 fps, then the smallest that contains every
   stream, then uncompressed over MJPEG, then native over emulated formats.
 * AE target fps ranges: a fixed range for every frame rate the device offers,
-  plus a variable one from 15 fps up. Advertised rates are capped at 60 fps
-  (30 fps above 1080p); sensor high-speed modes are not offered.
+  plus variable ones from 15 fps up to at most 60 fps. Advertised rates are
+  capped at 60 fps (30 fps above 1080p), or at 120 fps (30 fps above 2160p)
+  with the ISP [on the GPU](#on-the-gpu).
 * The active array is the largest capture size. For raw Bayer sensors it is the
   tallest shape instead, as their 16:9 modes lack the top and bottom of the
   field of view, however many pixels they have.
@@ -358,7 +359,8 @@ before it, unless it needs another capture mode.
   statistics.
 * If frames take more than 80% of the time there is, the spatial pass looks at
   half as many blocks; if that does not suffice it is left out, for as long as
-  the mode does not change. This happens with the largest modes.
+  the mode does not change. This happens with the largest modes. Beyond 60 fps
+  the motion and temporal passes can go as well, e.g. for 2160p at 120 fps.
 * For an output slightly smaller than the mode, such as 3840 of 4032 pixels, up
   to 3% are cut off at each edge. That is faster than scaling, and sharper.
 * A mode may be enlarged by up to 25% per side for an output that no mode is

@@ -49,6 +49,7 @@ constexpr int32_t kJpegHeaderSize = 256 * 1024;
 
 // Frame rate below which the lower end of the fps ranges does not go.
 constexpr int32_t kMinRangeFrameRate = 15;
+constexpr int32_t kMaxVariableFrameRate = 60;
 
 constexpr int32_t kThumbnailSizes[] = {0,   0,   176, 144, 240, 144, 256,
                                        144, 240, 160, 256, 154, 240, 180};
@@ -153,7 +154,11 @@ void CameraDescription::BuildCharacteristics() {
     std::set<std::array<int32_t, 2>> ranges;
     for (const int32_t rate : planner_.FrameRates()) {
         ranges.insert({rate, rate});
-        if (rate > kMinRangeFrameRate) ranges.insert({kMinRangeFrameRate, rate});
+        // More than 60 fps cost brightness and noise reduction: only for those
+        // who ask for nothing else.
+        if (rate > kMinRangeFrameRate && rate <= kMaxVariableFrameRate) {
+            ranges.insert({kMinRangeFrameRate, rate});
+        }
     }
     fps_ranges_.assign(ranges.begin(), ranges.end());
     std::sort(fps_ranges_.begin(), fps_ranges_.end(), [](const auto& a, const auto& b) {

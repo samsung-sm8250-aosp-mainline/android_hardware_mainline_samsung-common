@@ -315,7 +315,7 @@ class VulkanIsp : public GpuIsp {
             const double pixels = static_cast<double>(developed.width) * developed.height *
                                   (job.half ? 4 : 1);
             effort_ = FirstEffort(pixels, job.budget_ms);
-            late_frames_ = 0;
+            late_frames_ = -kFirstFrames;
             budget_ms_ = job.budget_ms;
             limited_size_ = job.output;
         }
@@ -323,12 +323,12 @@ class VulkanIsp : public GpuIsp {
         RecordDenoising(effort);
         if (!direct) {
             StartWriting(developed_);
-            Dispatch(effort > 0 ? kDevelop : kDevelopTemporal,
+            Dispatch(effort != 1 ? kDevelop : kDevelopTemporal,
                      Groups(developed.width, job.half ? 8 : 32),
                      Groups(developed.height, job.half ? 8 : 16));
             StopWriting(developed_);
         }
-        const Pass last = !direct ? scale : effort > 0 ? kDirect : kDirectTemporal;
+        const Pass last = !direct ? scale : effort != 1 ? kDirect : kDirectTemporal;
         Dispatch(last, Groups(job.output.width, 64), Groups(job.output.height, 16));
         auto to_host = Make<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
         to_host.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -347,7 +347,7 @@ class VulkanIsp : public GpuIsp {
         // What was denoised now is the history of the next frame.
         history_gains_ = job.gains;
         std::copy(std::begin(params_->work), std::end(params_->work), old_work_.begin());
-        has_history_ = true;
+        has_history_ = effort > 0;
         turn_ ^= 1;
         uint8_t* const y = output->data;
         result_ = {&*output, y, y + y_size, y + y_size + uv_size, y_stride, uv_stride, job.output};
@@ -382,10 +382,12 @@ class VulkanIsp : public GpuIsp {
     }
 
   private:
-    // How thorough to denoise: with the full spatial pass, a light one, or none.
-    static constexpr int kMaxEffort = 2;
+    // How thorough to denoise: with the full spatial pass, a light one, none, or
+    // not even with the temporal pass.
+    static constexpr int kMaxEffort = 3;
     // This many more slow frames than fast ones, to do less.
     static constexpr int kSlowFrames = 6;
+    static constexpr int kFirstFrames = 20;
     // Beyond this share of the budget, a step less is not enough.
     static constexpr double kMuchTooSlow = 1.4;
     // About what the full effort takes on an Adreno 650 while it also has to
@@ -397,19 +399,28 @@ class VulkanIsp : public GpuIsp {
         const double estimate = pixels * kMsPerPixel;
         return estimate <= budget_ms                  ? kMaxEffort
                : estimate <= kMuchTooSlow * budget_ms ? kMaxEffort - 1
-                                                      : 0;
+                                                      : LeastEffort(budget_ms);
     }
+
+    // At up to 60 fps there is always time for the temporal pass.
+    static int LeastEffort(double budget_ms) { return budget_ms < kShortBudgetMs ? 0 : 1; }
+    static constexpr double kShortBudgetMs = 10.0;
 
     // Less when frames take too long. Not more again, as switching is visible.
     void AdjustEffort(double budget_ms) {
         const double elapsed = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - submit_time_)
                                        .count();
+        // The first ones of a stream are slow whatever the effort.
+        if (late_frames_ < 0) {
+            ++late_frames_;
+            return;
+        }
         late_frames_ = std::max(late_frames_ + (elapsed > budget_ms ? 1 : -1), 0);
-        if (late_frames_ < kSlowFrames || effort_ == 0) return;
+        if (late_frames_ < kSlowFrames || effort_ <= LeastEffort(budget_ms)) return;
         late_frames_ = 0;
         // Much too long: right away as little as there is.
-        effort_ = elapsed > kMuchTooSlow * budget_ms ? 0 : effort_ - 1;
+        effort_ = elapsed > kMuchTooSlow * budget_ms ? LeastEffort(budget_ms) : effort_ - 1;
         LOG(INFO) << "GPU: " << elapsed << " of " << budget_ms << " ms, effort " << effort_;
     }
 
@@ -599,6 +610,7 @@ class VulkanIsp : public GpuIsp {
         Dispatch(kUnpack, Groups(width, 32), Groups(height, 8));
         StopWriting(mosaic_);
         StopWriting(small_new_);
+        if (effort == 0) return;
         StartWriting(motion_);
         if (has_history_) {
             // One more, as the region need not start with a tile.
@@ -615,10 +627,10 @@ class VulkanIsp : public GpuIsp {
         StopWriting(denoised_[turn_]);
         StopWriting(count_[turn_]);
         StopWriting(small_[turn_]);
-        if (effort == 0) return;
+        if (effort == 1) return;
         // All of it has been read.
         StartWriting(mosaic_);
-        Dispatch(effort == 1 ? kSpatialLight : kSpatial, Groups(width, 8), Groups(height, 8));
+        Dispatch(effort == 2 ? kSpatialLight : kSpatial, Groups(width, 8), Groups(height, 8));
         StopWriting(mosaic_);
     }
 

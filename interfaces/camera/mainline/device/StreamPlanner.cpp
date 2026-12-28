@@ -24,14 +24,17 @@ constexpr Size kStandardSizes[] = {
         {3840, 2160}, {1920, 1080}, {1440, 1080}, {1280, 720}, {640, 480}, {320, 240}, {176, 144},
 };
 
-// Advertised frame rate caps: sensor high-speed modes (120/240 fps) are not
-// offered as normal preview/video, and the software ISP is not fast enough for
-// large sizes at more than 30 fps unless it runs on the GPU.
+// Advertised frame rate caps. The software ISP is not fast enough for large
+// sizes at more than 30 fps, or anything above 60, unless it runs on the GPU.
 constexpr int32_t kMaxFrameRate = 60;
-constexpr int64_t kMinFrameDurationNs = 1'000'000'000LL / kMaxFrameRate;
+constexpr int32_t kMaxFrameRateGpu = 120;
 constexpr int64_t kMinLargeFrameDurationNs = 1'000'000'000LL / 30;
 constexpr int64_t kLargeArea = 1920LL * 1080;
 constexpr int64_t kLargeAreaGpu = 3840LL * 2160;
+
+int32_t MaxFrameRate(bool gpu) {
+    return gpu ? kMaxFrameRateGpu : kMaxFrameRate;
+}
 
 // Frame rates are rounded to whole numbers; allow a little slack for
 // intervals like 1001/30000.
@@ -110,7 +113,7 @@ StreamPlanner::StreamPlanner(const std::vector<FormatDescription>& formats, bool
         if (best == std::numeric_limits<int64_t>::max() || best <= 0) continue;
         const int64_t floor = size.Area() > (gpu_ ? kLargeAreaGpu : kLargeArea)
                                       ? kMinLargeFrameDurationNs
-                                      : kMinFrameDurationNs;
+                                      : 1'000'000'000LL / MaxFrameRate(gpu_);
         const bool contained =
                 std::any_of(modes_.begin(), modes_.end(),
                             [&](const CaptureMode& mode) { return mode.size.Contains(size); });
@@ -139,7 +142,7 @@ std::vector<int32_t> StreamPlanner::FrameRates() const {
     for (const auto& mode : modes_) {
         for (const auto& interval : mode.intervals) {
             const int32_t rate = FrameRate(interval.ToNanoseconds());
-            if (rate > 0 && rate <= kMaxFrameRate) rates.insert(rate);
+            if (rate > 0 && rate <= MaxFrameRate(gpu_)) rates.insert(rate);
         }
     }
     return std::vector<int32_t>(rates.begin(), rates.end());

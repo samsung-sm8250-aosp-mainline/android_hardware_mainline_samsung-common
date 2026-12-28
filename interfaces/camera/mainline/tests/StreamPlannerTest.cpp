@@ -95,11 +95,31 @@ TEST(StreamPlannerTest, EnlargesForFrameRate) {
     // Too large for that.
     EXPECT_EQ(plan({{6528, 3672}}, 60), (Size{6528, 3672}));
     for (const auto& output : planner.OutputSizes()) {
-        const int fps = output.size.Area() > 3840 * 2160 ? 30 : 60;
+        // 1632x1224 is enlarged up to 1920x1080 at 120 fps.
+        const int fps = output.size.Area() > 3840 * 2160   ? 30
+                        : output.size.Area() > 1920 * 1080 ? 60
+                                                           : 120;
         EXPECT_NEAR(1e9 / output.min_frame_duration_ns, fps, 0.1) << output.size.width;
     }
     // The CPU does not enlarge.
     EXPECT_EQ(StreamPlanner(WideSensor()).Plan({{3840, 2160}}, 60)->size, (Size{3840, 2160}));
+}
+
+TEST(StreamPlannerTest, HighFrameRates) {
+    const std::vector<FormatDescription> formats = {
+            Format(V4L2_PIX_FMT_SGRBG10P,
+                   {Frame(4032, 3024, {{1, 30}}), Frame(4032, 2268, {{1, 120}, {1, 60}, {1, 30}}),
+                    Frame(2016, 1134, {{1, 240}, {1, 120}, {1, 60}, {1, 30}})})};
+    StreamPlanner planner(formats, /*gpu=*/true);
+    EXPECT_EQ(planner.FrameRates(), (std::vector<int32_t>{30, 60, 120}));
+    EXPECT_EQ(planner.Plan({{1920, 1080}}, 120)->size, (Size{2016, 1134}));
+    EXPECT_EQ(planner.Plan({{1920, 1080}, {3840, 2160}}, 120)->size, (Size{4032, 2268}));
+    for (const auto& output : planner.OutputSizes()) {
+        const int fps = output.size.Area() > 3840 * 2160 ? 30 : 120;
+        EXPECT_NEAR(1e9 / output.min_frame_duration_ns, fps, 0.1) << output.size.width;
+    }
+    // Too much for the CPU.
+    EXPECT_EQ(StreamPlanner(formats).FrameRates(), (std::vector<int32_t>{30, 60}));
 }
 
 TEST(StreamPlannerTest, EnlargesToStandardSize) {

@@ -29,6 +29,9 @@ constexpr int kMaxStallingStreams = 1;
 // Frames that can be in flight in the pipeline
 // (ANDROID_REQUEST_PIPELINE_MAX_DEPTH).
 constexpr uint8_t kPipelineMaxDepth = 4;
+// Buffers of an output stream that can be with the HAL. More than frames in
+// flight, as requests would have to wait whenever a consumer is a little late.
+constexpr int32_t kMaxStreamBuffers = 2 * kPipelineMaxDepth;
 
 // Exposure compensation: +-3 EV in steps of 1/6 EV, fine enough for a slider.
 constexpr int32_t kAeCompensationStepsPerEv = 6;

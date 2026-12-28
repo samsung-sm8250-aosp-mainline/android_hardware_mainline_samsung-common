@@ -49,6 +49,9 @@ using device::StreamBuffer;
 // Size of the request and result metadata queues.
 constexpr size_t kMetadataQueueSize = 1 << 20;
 
+// Largest streams to use kMaxStreamBuffers for.
+constexpr int64_t kMaxExtraBuffersArea = 3840LL * 2160;
+
 // Longest time to wait for the consumer to release an output buffer.
 constexpr int kAcquireFenceTimeoutMs = 1000;
 // How long the end of the last request may take after its result.
@@ -232,7 +235,9 @@ bool CameraDeviceSession::IsClosed() {
         hal.overrideFormat = format;
         hal.producerUsage = BufferUsage::CPU_WRITE_OFTEN;
         hal.consumerUsage = static_cast<BufferUsage>(0);
-        hal.maxBuffers = kPipelineMaxDepth;
+        // An encoder may not have the address space for more of the large ones.
+        hal.maxBuffers = streams[stream.id].size.Area() > kMaxExtraBuffersArea ? kPipelineMaxDepth
+                                                                               : kMaxStreamBuffers;
         hal.overrideDataSpace = stream.dataSpace;
         hal.supportOffline = false;
         hal.enableHalBufferManager = false;

@@ -50,6 +50,13 @@ bool SameInterval(const Fraction& a, const Fraction& b) {
            static_cast<uint64_t>(b.numerator) * a.denominator;
 }
 
+// A sensor drops frames while the driver has no buffer for them. Beyond 60 fps
+// it takes only a short delay to use up the usual ones.
+uint32_t CaptureBuffers(const Fraction& interval) {
+    constexpr int64_t kShortFrameNs = 1'000'000'000LL / 65;
+    return interval.ToNanoseconds() < kShortFrameNs ? 2 * kPipelineMaxDepth : kPipelineMaxDepth;
+}
+
 void CopyRaw(const CaptureFormat& format, const CapturedFrame& frame, Size size, RawFrame* out) {
     const auto bayer = GetBayerFormat(format.fourcc);
     if (!bayer || frame.planes.size() != 1 || format.planes.size() != 1 ||
@@ -141,7 +148,7 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
         }
         requested_interval_ = target;
         interval_ = applied.ok() && applied->ToNanoseconds() > 0 ? *applied : target;
-        if (auto started = device_->StartStreaming(kPipelineMaxDepth); !started.ok()) {
+        if (auto started = device_->StartStreaming(CaptureBuffers(interval_)); !started.ok()) {
             return started.error();
         }
         if (raw_ && gpu_clock_.has_value()) gpu_clock_->Raise();
