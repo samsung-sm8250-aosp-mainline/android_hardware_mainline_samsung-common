@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <numeric>
 
 #include <android-base/logging.h>
 #include <libyuv/convert.h>
@@ -232,23 +233,6 @@ Planes CropPlanes(const I420Image& image, const Rect& crop) {
             image.v() + static_cast<size_t>(crop.y / 2) * image.uv_stride() + crop.x / 2};
 }
 
-// Crops and scales `source` into `scratch` resized to `output`, or returns the
-// crop of `source` itself when no scaling is needed.
-Planes CropScale(const I420Image& source, const Rect& crop, Size output, I420Image* scratch,
-                 int* y_stride, int* uv_stride) {
-    if (crop.width == output.width && crop.height == output.height) {
-        *y_stride = source.y_stride();
-        *uv_stride = source.uv_stride();
-        return CropPlanes(source, crop);
-    }
-    scratch->Resize(output.width, output.height);
-    scratch->full_range = source.full_range;
-    ScaleToI420(source, crop, scratch);
-    *y_stride = scratch->y_stride();
-    *uv_stride = scratch->uv_stride();
-    return {scratch->y(), scratch->u(), scratch->v()};
-}
-
 }  // namespace
 
 void ScaleToI420(const I420Image& source, const Rect& crop, I420Image* destination) {
@@ -262,20 +246,67 @@ void ScaleToI420(const I420Image& source, const Rect& crop, I420Image* destinati
 
 namespace {
 
-// Calls `work(from, to)` for all of the rows, in parts with an even start.
-void InStrips(WorkerPool* pool, int rows, const std::function<void(int, int)>& work) {
-    constexpr int kStripRows = 128;
-    if (pool == nullptr || rows <= kStripRows) {
-        work(0, rows);
-        return;
-    }
-    pool->Run((rows + kStripRows - 1) / kStripRows, [&](int strip) {
-        work(strip * kStripRows, std::min((strip + 1) * kStripRows, rows));
-    });
-}
-
 ptrdiff_t RowOffset(int row, int stride) {
     return static_cast<ptrdiff_t>(row) * stride;
+}
+
+// Output rows to scale at once. Strips have to start at a whole and even row of
+// both images, or there would be seams between them. Enlarging also needs the
+// rows around a strip: all at once then.
+int StripRows(int rows_in, int rows_out) {
+    constexpr int kStripRows = 128;
+    if (rows_in < rows_out) return rows_out;
+    const int unit = 2 * rows_out / std::gcd(rows_in, rows_out);
+    return std::min(std::max(kStripRows / unit, 1) * unit, rows_out);
+}
+
+// Crops and scales `source` in strips, and calls `work(planes, y_stride,
+// uv_stride, from, to)` with each. Scaled luma goes to `luma` if there is one,
+// everything else to `scratch`.
+void ScaleInStrips(const I420Image& source, const Rect& crop, Size output, uint8_t* luma,
+                   int luma_stride, I420Image* scratch, WorkerPool* pool,
+                   const std::function<void(const Planes&, int, int, int, int)>& work) {
+    const Planes src = CropPlanes(source, crop);
+    const int ys = source.y_stride();
+    const int uvs = source.uv_stride();
+    const bool scale = crop.width != output.width || crop.height != output.height;
+    if (scale) {
+        scratch->Resize(output.width, output.height);
+        scratch->full_range = source.full_range;
+        if (luma == nullptr) {
+            luma = scratch->y();
+            luma_stride = scratch->y_stride();
+        }
+    }
+    const int strip_rows = StripRows(crop.height, output.height);
+    const auto strip = [&](int index) {
+        const int from = index * strip_rows;
+        const int to = std::min(from + strip_rows, output.height);
+        const auto row_in = [&](int row) {
+            return static_cast<int>(static_cast<int64_t>(row) * crop.height / output.height);
+        };
+        const int first = row_in(from);
+        const Planes in = {src.y + RowOffset(first, ys), src.u + RowOffset(first / 2, uvs),
+                           src.v + RowOffset(first / 2, uvs)};
+        if (!scale) {
+            work(in, ys, uvs, from, to);
+            return;
+        }
+        const int scaled_uvs = scratch->uv_stride();
+        uint8_t* const y = luma + RowOffset(from, luma_stride);
+        uint8_t* const u = scratch->u() + RowOffset(from / 2, scaled_uvs);
+        uint8_t* const v = scratch->v() + RowOffset(from / 2, scaled_uvs);
+        libyuv::I420Scale(in.y, ys, in.u, uvs, in.v, uvs, crop.width, row_in(to) - first, y,
+                          luma_stride, u, scaled_uvs, v, scaled_uvs, output.width, to - from,
+                          libyuv::kFilterBilinear);
+        work({y, u, v}, luma_stride, scaled_uvs, from, to);
+    };
+    const int strips = (output.height + strip_rows - 1) / strip_rows;
+    if (pool == nullptr) {
+        for (int index = 0; index < strips; ++index) strip(index);
+    } else {
+        pool->Run(strips, strip);
+    }
 }
 
 }  // namespace
@@ -305,38 +336,35 @@ bool ScaleToYuv(const I420Image& source, const Rect& crop, Size output,
         return false;
     }
 
-    int ys, uvs;
-    const Planes scaled = CropScale(source, crop, output, scratch, &ys, &uvs);
-    const uint8_t* const first = nv12 ? scaled.u : scaled.v;
-    const uint8_t* const second = nv12 ? scaled.v : scaled.u;
     uint8_t* const chroma = nv12 ? destination.cb : destination.cr;
-    InStrips(pool, output.height, [&](int from, int to) {
-        libyuv::CopyPlane(scaled.y + RowOffset(from, ys), ys,
-                          destination.y + RowOffset(from, destination.y_stride),
-                          destination.y_stride, output.width, to - from);
-        const int row = from / 2;
-        libyuv::MergeUVPlane(first + RowOffset(row, uvs), uvs, second + RowOffset(row, uvs), uvs,
-                             chroma + RowOffset(row, destination.c_stride), destination.c_stride,
-                             cw, (to + 1) / 2 - row);
-    });
+    ScaleInStrips(source, crop, output, destination.y, destination.y_stride, scratch, pool,
+                  [&](const Planes& scaled, int ys, int uvs, int from, int to) {
+                      uint8_t* const y = destination.y + RowOffset(from, destination.y_stride);
+                      if (scaled.y != y) {
+                          libyuv::CopyPlane(scaled.y, ys, y, destination.y_stride, output.width,
+                                            to - from);
+                      }
+                      libyuv::MergeUVPlane(nv12 ? scaled.u : scaled.v, uvs,
+                                           nv12 ? scaled.v : scaled.u, uvs,
+                                           chroma + RowOffset(from / 2, destination.c_stride),
+                                           destination.c_stride, cw, (to + 1) / 2 - from / 2);
+                  });
     return true;
 }
 
 bool ScaleToRgba(const I420Image& source, const Rect& crop, Size output,
                  const RgbaDestination& destination, I420Image* scratch, WorkerPool* pool) {
-    int ys, uvs;
-    const Planes scaled = CropScale(source, crop, output, scratch, &ys, &uvs);
     // libyuv's ABGR is R, G, B, A in memory.
     const auto convert = source.full_range ? &libyuv::J420ToABGR : &libyuv::I420ToABGR;
     std::atomic<bool> ok = true;
-    InStrips(pool, output.height, [&](int from, int to) {
-        const ptrdiff_t chroma = RowOffset(from / 2, uvs);
-        if (convert(scaled.y + RowOffset(from, ys), ys, scaled.u + chroma, uvs, scaled.v + chroma,
-                    uvs, destination.data + RowOffset(from, destination.stride_bytes),
-                    destination.stride_bytes, output.width, to - from) != 0) {
-            ok = false;
-        }
-    });
+    ScaleInStrips(source, crop, output, nullptr, 0, scratch, pool,
+                  [&](const Planes& scaled, int ys, int uvs, int from, int to) {
+                      if (convert(scaled.y, ys, scaled.u, uvs, scaled.v, uvs,
+                                  destination.data + RowOffset(from, destination.stride_bytes),
+                                  destination.stride_bytes, output.width, to - from) != 0) {
+                          ok = false;
+                      }
+                  });
     return ok;
 }
 

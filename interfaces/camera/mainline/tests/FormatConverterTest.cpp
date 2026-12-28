@@ -257,6 +257,49 @@ TEST_F(ScaleTest, OnSeveralCores) {
     }
 }
 
+TEST_F(ScaleTest, NoSeams) {
+    constexpr Size kSize = {1920, 1080};
+    I420Image image;
+    image.Resize(kSize.width, kSize.height);
+    uint32_t noise = 1;
+    const auto fill = [&](uint8_t* data, int stride, int width, int height) {
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                noise = noise * 1103515245 + 12345;
+                data[y * stride + x] = static_cast<uint8_t>(noise >> 16);
+            }
+        }
+    };
+    fill(image.y(), image.y_stride(), kSize.width, kSize.height);
+    fill(image.u(), image.uv_stride(), kSize.width / 2, kSize.height / 2);
+    fill(image.v(), image.uv_stride(), kSize.width / 2, kSize.height / 2);
+    WorkerPool pool(4);
+    const Rect all = {0, 0, kSize.width, kSize.height};
+    for (const Size out :
+         {Size{960, 540}, Size{1280, 720}, Size{720, 480}, Size{854, 480}, Size{2560, 1440}}) {
+        I420Image whole;
+        whole.Resize(out.width, out.height);
+        ScaleToI420(image, all, &whole);
+        std::vector<uint8_t> luma(out.Area()), chroma(out.Area() / 2);
+        ASSERT_TRUE(
+                ScaleToYuv(image, all, out,
+                           {luma.data(), chroma.data(), chroma.data() + 1, out.width, out.width, 2},
+                           &scratch_, &pool));
+        int64_t different = 0;
+        for (int y = 0; y < out.height; ++y) {
+            for (int x = 0; x < out.width; ++x) {
+                const size_t at = static_cast<size_t>(y) * out.width + x;
+                different += luma[at] != whole.y()[y * whole.y_stride() + x];
+                if (y % 2 != 0) continue;
+                const uint8_t* const plane = x % 2 == 0 ? whole.u() : whole.v();
+                different += chroma[static_cast<size_t>(y / 2) * out.width + x] !=
+                             plane[y / 2 * whole.uv_stride() + x / 2];
+            }
+        }
+        EXPECT_EQ(different, 0) << out.width << "x" << out.height;
+    }
+}
+
 TEST_F(ScaleTest, Black) {
     FillBlack(&source_);
     EXPECT_TRUE(source_.full_range);
