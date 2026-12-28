@@ -279,11 +279,13 @@ own thread:
   reports searching. Cameras with a flash run a short precapture sequence, see
   below.
 * Autofocus looks for the most contrast. The lens moves through its range
-  without stopping, a step with every frame, and each frame counts for where
-  the lens was while the AF region was exposed. Then it goes back past the
-  sharpest position in smaller steps, and there, which takes about half a
-  second at 30 fps. At the ends of the range it takes more contrast to report
-  focus. Scans that continuous AF starts wait for AE, those that the user asks
+  without stopping, a step with every frame (but not more often than every
+  10 ms), and each frame counts for where the lens was while the AF region was
+  exposed. Then it goes back past the sharpest position in smaller steps, and
+  there, which takes about half a second at any frame rate. At the ends of the
+  range it takes more contrast to report focus. With nothing to focus on, the
+  lens goes to the default value of `V4L2_CID_FOCUS_ABSOLUTE`, which should be
+  infinity. Scans that continuous AF starts wait for AE, those that the user asks
   for do not. With the software ISP the sharpness is measured in the raw frame:
   the two greens of a Bayer block show the same details but different noise.
   In continuous modes it starts over when the scene changes.

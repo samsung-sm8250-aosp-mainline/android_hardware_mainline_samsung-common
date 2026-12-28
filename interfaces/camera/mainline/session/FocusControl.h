@@ -20,15 +20,16 @@ namespace aidl::android::hardware::camera::mainline {
 
 // Contrast-based autofocus controller driving a VCM lens sub-device via
 // V4L2_CID_FOCUS_ABSOLUTE. Moves the lens through its range without stopping, a
-// step with every frame, then in smaller steps back past where the image was
+// step with every frame or two, then in smaller steps back past where the image was
 // sharpest, and goes there. In continuous AF modes, watches for changes in
 // sharpness.
 class FocusControl {
   public:
     // Steps through the whole range.
-    static constexpr int kSweepSteps = 8;
+    static constexpr int kSweepSteps = 10;
     // Those of the second look, around the peak.
     static constexpr int kFineSteps = 3;
+    // The following are for 30 fps or less; faster streams take more frames.
     // Frames after which to go on without one that shows the wanted position.
     static constexpr int kMaxWaitFrames = 5;
     static constexpr int kRescanCooldownFrames = 25;
@@ -52,10 +53,12 @@ class FocusControl {
     // The following frames are not comparable with those so far: they show
     // another field of view.
     void Rebase();
-    // How long each row of the next frames is exposed, and reading all takes.
-    void SetTiming(int64_t exposure_ns, int64_t readout_ns) {
+    // How long each row of the next frames is exposed, reading all takes, and the
+    // time from one frame to the next, 0 when not known.
+    void SetTiming(int64_t exposure_ns, int64_t readout_ns, int64_t frame_ns = 0) {
         exposure_ns_ = exposure_ns;
         readout_ns_ = readout_ns;
+        frame_ns_ = frame_ns;
     }
     // The part of the field of view that is visible, as fractions: left, top,
     // right, bottom.
@@ -83,6 +86,10 @@ class FocusControl {
     static double MeasureSharpnessWindow(const I420Image& image, float x0, float y0, float x1,
                                          float y1);
     int32_t Quantize(int32_t value) const;
+    // As many frames as take the time of `count` at 30 fps, but no less.
+    int Frames(int count) const;
+    // Where the lens goes when there is nothing to focus on: far away.
+    int32_t RestPosition() const;
     void BeginScan(bool active);
     void BeginFirstSweep();
     void BeginSweep(State state, int32_t from, int32_t to, int steps);
@@ -117,6 +124,7 @@ class FocusControl {
     std::deque<std::pair<int64_t, int32_t>> moves_;
     int64_t exposure_ns_ = 0;
     int64_t readout_ns_ = 0;
+    int64_t frame_ns_ = 0;
 
     // Positions still to visit, and what was seen so far.
     std::vector<int32_t> scan_positions_;

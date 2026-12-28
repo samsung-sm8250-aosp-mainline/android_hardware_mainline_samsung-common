@@ -444,7 +444,7 @@ double SoftIsp::MeasureSharpness(const Source& source, const Rect& region) {
     const double level = std::max(total.level / count - source.black, 1.0);
     // What is left of the noise must not look like a peak where there is
     // nothing to see.
-    const double floor = 8.0 * std::sqrt(total.square) / count;
+    const double floor = 16.0 * std::sqrt(total.square) / count;
     return (std::max(total.product / count, 0.0) + floor) / (level * level);
 }
 

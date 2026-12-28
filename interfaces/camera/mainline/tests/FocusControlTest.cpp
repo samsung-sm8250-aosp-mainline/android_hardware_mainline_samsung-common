@@ -320,6 +320,38 @@ TEST(FocusControlTest, RescansWhenExposureNeverSettles) {
     EXPECT_NEAR(lens.pos(), 290, 5);
 }
 
+TEST(FocusControlTest, FastFramesTakeMore) {
+    // At 120 fps the frames that show the lens come later, counted in frames.
+    FakeLensControl lens({205, 323, 1, 205});
+    FocusControl af(&lens);
+    af.Start();
+    af.SetTiming(4'000'000, 8'000'000, 8'333'333);
+    af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+    for (int frame = 0; frame < 3 * FocusControl::kMaxExposureFrames; ++frame) {
+        af.Update(1.0, 0, /*exposure_settled=*/false);
+        ASSERT_EQ(lens.pos(), 205);
+    }
+    for (int frame = 0; frame < 200; ++frame) {
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+        af.Update(SharpnessAt(lens.pos(), 290));
+    }
+    EXPECT_EQ(af.af_state(), ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED);
+    EXPECT_NEAR(lens.pos(), 290, 5);
+}
+
+TEST(FocusControlTest, RestsAtInfinity) {
+    // The range goes on beyond it.
+    FakeLensControl lens({187, 360, 1, 205});
+    FocusControl af(&lens);
+    af.Start();
+    for (int frame = 0; frame < 200; ++frame) {
+        af.Prepare(AfSettings(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE));
+        af.Update(1.0);
+        if (af.af_state() == ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED) break;
+    }
+    EXPECT_EQ(lens.pos(), 205);
+}
+
 TEST(FocusControlTest, MeasureSharpnessPrefersDetail) {
     I420Image flat;
     flat.Resize(64, 64);

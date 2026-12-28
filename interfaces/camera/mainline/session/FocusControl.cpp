@@ -34,6 +34,9 @@ constexpr double kBlurDropRatio = 0.65;
 constexpr double kSharpJumpRatio = 1.60;
 // How far the lens lags behind.
 constexpr int64_t kLensLagNs = 8'000'000;
+// The lens does not get far in less time than this.
+constexpr int64_t kMinStepNs = 10'000'000;
+constexpr int64_t kSlowFrameNs = 33'333'333;
 // The sweep stops when two positions in a row are this much less sharp than the
 // best one.
 constexpr double kPastPeakRatio = 0.80;
@@ -131,6 +134,18 @@ int32_t FocusControl::Quantize(int32_t value) const {
     const int32_t step = std::max(range_->step, 1);
     const int32_t snapped = range_->minimum + ((clamped - range_->minimum + step / 2) / step) * step;
     return std::clamp(snapped, range_->minimum, range_->maximum);
+}
+
+int FocusControl::Frames(int count) const {
+    if (frame_ns_ <= 0 || frame_ns_ >= kSlowFrameNs) return count;
+    return static_cast<int>((count * kSlowFrameNs + frame_ns_ - 1) / frame_ns_);
+}
+
+int32_t FocusControl::RestPosition() const {
+    // The driver knows better than to use the end of the range, which may be
+    // beyond what is infinitely far away.
+    const int32_t position = range_->default_value;
+    return position >= range_->minimum && position <= range_->maximum ? position : range_->minimum;
 }
 
 std::array<float, 4> FocusControl::window() const {
@@ -249,7 +264,7 @@ void FocusControl::LockResult() {
     lens_state_ = ANDROID_LENS_STATE_STATIONARY;
     exposure_frames_ = 0;
     // There may be nothing to focus on: do not hunt all the time.
-    cooldown_frames_ = focused_ ? kRescanCooldownFrames : 3 * kRescanCooldownFrames;
+    cooldown_frames_ = Frames(focused_ ? kRescanCooldownFrames : 3 * kRescanCooldownFrames);
     blur_frames_ = 0;
     if (active_scan_) {
         trigger_locked_ = true;
@@ -275,8 +290,12 @@ bool FocusControl::PastPeak() const {
     double lowest = best->second;
     for (const auto& sample : samples_) lowest = std::min(lowest, sample.second);
     const double limit = best->second * kPastPeakRatio;
+    // There may be several samples for a position.
+    const auto past = [&](const auto& sample, double steps) {
+        return sample.second < limit && std::abs(sample.first - best->first) >= steps * scan_step_;
+    };
     return best->second >= lowest * kPeakRatio && samples_.end() - best > 2 &&
-           samples_.end()[-1].second < limit && samples_.end()[-2].second < limit;
+           past(samples_.end()[-1], 1.5) && past(samples_.end()[-2], 0.7);
 }
 
 void FocusControl::GoToPeak() {
@@ -320,7 +339,7 @@ void FocusControl::GoToPeak() {
                    Quantize(static_cast<int32_t>(std::lround(peak - reach))), kFineSteps);
         return;
     }
-    if (best_score_ < min_score_ * kNothingRatio) peak = range_->minimum;
+    if (best_score_ < min_score_ * kNothingRatio) peak = RestPosition();
     MoveTo(static_cast<int32_t>(std::lround(peak)));
     locked_sharpness_ = best_score_;
     state_ = State::kConfirm;
@@ -333,7 +352,7 @@ void FocusControl::Rebase() {
     // Continuous AF takes a new reference when it looks again.
     locked_sharpness_ = 0.0;
     blur_frames_ = 0;
-    cooldown_frames_ = std::max(cooldown_frames_, kBlurConfirmFrames);
+    cooldown_frames_ = std::max(cooldown_frames_, Frames(kBlurConfirmFrames));
 }
 
 void FocusControl::Prepare(const RequestSettings& settings) {
@@ -413,7 +432,7 @@ void FocusControl::Prepare(const RequestSettings& settings) {
                     af_state_ = ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
                 } else {
                     af_state_ = PassiveState();
-                    cooldown_frames_ = kRescanCooldownFrames;
+                    cooldown_frames_ = Frames(kRescanCooldownFrames);
                 }
             }
             break;
@@ -432,7 +451,7 @@ void FocusControl::Update(double sharpness, int64_t frame_timestamp_ns, bool exp
             return;
         }
         // The brightness of some scenes never settles.
-        if (!exposure_settled && exposure_frames_ < kMaxIdleExposureFrames) {
+        if (!exposure_settled && exposure_frames_ < Frames(kMaxIdleExposureFrames)) {
             ++exposure_frames_;
             return;
         }
@@ -448,7 +467,7 @@ void FocusControl::Update(double sharpness, int64_t frame_timestamp_ns, bool exp
             const bool changed = sharpness < locked_sharpness_ * kBlurDropRatio ||
                                  sharpness > locked_sharpness_ * kSharpJumpRatio;
             if (changed) {
-                if (++blur_frames_ >= kBlurConfirmFrames) BeginScan(/*active=*/false);
+                if (++blur_frames_ >= Frames(kBlurConfirmFrames)) BeginScan(/*active=*/false);
             } else {
                 blur_frames_ = 0;
                 // Track slow scene drift so the reference does not go stale.
@@ -463,14 +482,16 @@ void FocusControl::Update(double sharpness, int64_t frame_timestamp_ns, bool exp
 
     if (state_ == State::kWait) {
         // Details get lost where the image is too bright, for example.
-        if (exposure_settled || ++exposure_frames_ >= kMaxExposureFrames) BeginFirstSweep();
+        if (exposure_settled || ++exposure_frames_ >= Frames(kMaxExposureFrames)) {
+            BeginFirstSweep();
+        }
         return;
     }
     exposure_changed_ |= !exposure_settled;
     const std::optional<double> position = PositionDuring(frame_timestamp_ns);
     if (state_ == State::kConfirm) {
         const bool arrived = position.has_value() && std::abs(*position - position_) < 1.0;
-        if (!arrived && ++wait_frames_ < kMaxWaitFrames) return;
+        if (!arrived && ++wait_frames_ < Frames(kMaxWaitFrames)) return;
         if (arrived && sharpness < best_score_ * kConfirmRatio && focused_ && !refined_) {
             // Something moved, or the exposure changed: look again, close by.
             refined_ = true;
@@ -490,12 +511,14 @@ void FocusControl::Update(double sharpness, int64_t frame_timestamp_ns, bool exp
     if (more && !(state_ == State::kSweep && PastPeak())) {
         // Without waiting for a frame that shows the last position: which one
         // shows what is known afterwards.
-        MoveTo(scan_positions_[scan_index_++]);
+        if (frame_timestamp_ns <= 0 || Now() - moves_.back().first >= kMinStepNs) {
+            MoveTo(scan_positions_[scan_index_++]);
+        }
         return;
     }
     const bool arrived =
             position.has_value() && std::abs(*position - scan_positions_.back()) < 0.3 * scan_step_;
-    if (more || arrived || ++wait_frames_ >= kMaxWaitFrames) GoToPeak();
+    if (more || arrived || ++wait_frames_ >= Frames(kMaxWaitFrames)) GoToPeak();
 }
 
 double FocusControl::MeasureSharpness(const I420Image& image) {

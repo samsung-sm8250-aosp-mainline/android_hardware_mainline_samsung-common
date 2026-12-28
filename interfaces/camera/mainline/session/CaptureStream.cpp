@@ -163,7 +163,8 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
     still_capture_ = settings.still_capture;
     const auto duration = static_cast<double>(FrameDurationNs());
     focus_control_.SetTiming(static_cast<int64_t>(duration * isp_3a_.exposure_fraction()),
-                             static_cast<int64_t>(duration * isp_3a_.readout_fraction()));
+                             static_cast<int64_t>(duration * isp_3a_.readout_fraction()),
+                             static_cast<int64_t>(duration));
     focus_control_.Prepare(settings);
     ae_locked_ = settings.ae_lock;
     controls_.SetConstantFrameRate(settings.fps_range[0] == settings.fps_range[1]);
