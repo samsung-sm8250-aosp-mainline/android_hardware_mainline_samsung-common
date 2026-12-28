@@ -37,7 +37,7 @@ shared vec2 found_cost;
 float bright(vec4 v) { return dot(v, vec4(0.25)); }
 
 // Without what only one of the exposures shows.
-float comparable(vec4 v) { return bright(min(v, kComparable * min(p.limit, 1.0))); }
+float comparable(vec4 v) { return bright(min(v, kComparable * min(p.limit, p.other_limit))); }
 
 // A pixel of the small image of this frame, or its like.
 float new_small(ivec2 at) {
@@ -192,10 +192,11 @@ void main() {
     // See level.comp for what these are for. The brightness tells nothing where one
     // of them shows the most light it can, or the other one next to none.
     const float mean = sum / float(kCount);
-    const bool lit = mean < 0.7 * kComparable * min(p.limit, 1.0) &&
+    const bool lit = mean < 0.7 * kComparable * min(p.limit, p.other_limit) &&
                      found_cost.y / float(kCount) > 12.0 * max(p.gain.x, max(p.gain.y, p.gain.z));
     const float contrast = square / float(kCount) - mean * mean;
-    const float noise = dot(p.shot * mean + p.read, vec4(0.25)) / float(4 * kSmall * kSmall);
+    const vec4 variance = (p.shot + p.other_shot) * mean + p.read + p.other_read;
+    const float noise = dot(variance, vec4(0.25)) / float(4 * kSmall * kSmall);
     const bool detailed = contrast > 0.001 * mean * mean + 4.0 * noise;
     imageStore(motion, tile, vec4(shift, lit ? log2(ratio) : 99.0, detailed ? 1.0 : 0.0));
 }

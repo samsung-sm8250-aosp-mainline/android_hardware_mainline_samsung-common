@@ -25,17 +25,25 @@ const vec2 kNear[8] = vec2[](vec2(1, 0), vec2(0, 1), vec2(-1, 0), vec2(0, -1),
 const vec2 kFar[8] = vec2[](vec2(1.3, 0.4), vec2(-0.4, 1.3), vec2(-1.3, -0.4), vec2(0.4, -1.3),
                             vec2(2.2, 2.0), vec2(-2.0, 2.2), vec2(-2.2, -2.0), vec2(2.0, -2.2));
 
-// How much brighter to make a block. That depends on the brightness around it, not
-// on its own, which keeps the contrast of details.
-float brighten(vec4 v, vec2 here) {
+float stops(vec4 v) { return log2(max(brightness(v), exp2(kLookFirst))); }
+
+// How much brighter to make the samples of a block. That depends on the brightness around
+// it, not on its own, which keeps the contrast of details. At an edge the samples get
+// different amounts of light as they are not in the same place, but the colours have to
+// stay the same: `own` is for each of them.
+vec4 brighten(vec4 own, vec2 here) {
     const vec2 at = clamp(here, vec2(p.work.xy) + 0.5 * float(kSmall),
                           vec2(p.work.zw) - 0.5 * float(kSmall));
     const vec2 around = textureLod(look, at / float(kSmall) / vec2(textureSize(look, 0)), 0.0).xy;
-    const float own = log2(max(brightness(v), exp2(kLookFirst)));
-    const float step = clamp((around.x * own + around.y - kLookFirst) * kLookPerStop, 0.0,
-                             float(kLookSteps) - 1.001);
-    const int i = int(step);
-    return exp2(mix(p.look[i / 4][i % 4], p.look[(i + 1) / 4][(i + 1) % 4], fract(step)));
+    vec4 result;
+    for (int k = 0; k < 4; ++k) {
+        const float step = clamp((around.x * own[k] + around.y - kLookFirst) * kLookPerStop, 0.0,
+                                 float(kLookSteps) - 1.001);
+        const int i = int(step);
+        result[k] =
+                exp2(mix(p.look[i / 4][i % 4], p.look[(i + 1) / 4][(i + 1) % 4], fract(step)));
+    }
+    return result;
 }
 
 void main() {
@@ -117,15 +125,38 @@ void main() {
     colour[red ^ 1] -= uneven;
     colour[red ^ 2] += uneven;
     // Sharpen what stands out of the noise.
-    float edge = value - dot(plain, vec4(0.25));
-    // Next to a lamp, everything would become black.
-    if (kMode == kHdr) edge = clamp(edge, -0.3 * abs(value), 0.3 * abs(value));
-    level += p.sharpen * edge * smoothstep(1.0, 4.0, abs(edge) / sigma);
-    vec4 last_ = vec4(level) + colour;
+    vec4 last_;
     if (kMode == kHdr) {
+        // The samples are a quarter of a block away from its middle.
+        const float middle = stops(smooth_);
+        vec4 near, far;
+        for (int i = 0; i < 4; ++i) {
+            near[i] = stops(others[i]);
+            far[i] = stops(others[i + 4]);
+        }
+        const vec4 beside = near - middle;
+        const vec4 own = middle + 0.25 * (beside.zxzx + beside.wwyy);
         // Not the light that is taken away later.
         const vec4 veil = veil_of_block();
-        last_ = ((last_ * p.veil.w - veil) * brighten(smooth_, here) + veil) / p.veil.w;
+        const float dark = dot(veil, vec4(0.25));
+        // As bright as they get in the end: next to the sky, what is compared with that
+        // before would become black.
+        const vec4 near_gain = brighten(near, here), far_gain = brighten(far, here);
+        const float gain = brighten(vec4(middle), here).x;
+        const float light = (value * p.veil.w - dark) * gain;
+        float sum = light;
+        for (int i = 0; i < 4; ++i) {
+            sum += (dot(others[i], vec4(0.25)) * p.veil.w - dark) * near_gain[i] +
+                   (dot(others[i + 4], vec4(0.25)) * p.veil.w - dark) * far_gain[i];
+        }
+        const float edge = light - sum / 9.0;
+        last_ = ((vec4(level) + colour) * p.veil.w - veil) * brighten(own, here) + veil;
+        last_ += p.sharpen * edge * smoothstep(1.0, 4.0, abs(edge) / (sigma * gain));
+        last_ /= p.veil.w;
+    } else {
+        const float edge = value - dot(plain, vec4(0.25));
+        level += p.sharpen * edge * smoothstep(1.0, 4.0, abs(edge) / sigma);
+        last_ = vec4(level) + colour;
     }
     imageStore(result, block, min(last_, 1.0));
 }

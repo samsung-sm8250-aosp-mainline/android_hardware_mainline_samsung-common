@@ -49,12 +49,12 @@ TEST(HdrLookTest, MakesHighlightsFit) {
     // Bright, with room for the details of it.
     EXPECT_GT(last, 0.35);
     EXPECT_LT(last, 0.85);
-    // Faces and the like stay as they are, shadows get a little brighter.
+    // Everything else gets darker, shadows less so.
     EXPECT_NEAR(look.gain[static_cast<int>((std::log2(0.2) - HdrLook::kFirst) *
                                            HdrLook::kStepsPerStop)],
-                0.0, 0.15);
-    EXPECT_GT(look.gain[8], 0.3);
-    EXPECT_LT(look.gain[8], 1.2);
+                -0.8, 0.15);
+    EXPECT_GT(look.gain[8], -0.1);
+    EXPECT_LT(look.gain[8], 0.5);
 }
 
 TEST(HdrLookTest, GivesTheSkyItsShare) {

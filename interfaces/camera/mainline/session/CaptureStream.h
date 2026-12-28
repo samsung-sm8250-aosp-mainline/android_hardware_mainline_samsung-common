@@ -19,6 +19,7 @@
 #include "isp/SoftIsp.h"
 #include "session/DeviceControls.h"
 #include "session/FocusControl.h"
+#include "session/HdrPlan.h"
 #include "session/PipelineController.h"
 #include "session/RequestSettings.h"
 #include "v4l2/VideoDevice.h"
@@ -82,10 +83,10 @@ class CaptureStream {
     // unpacked sensor samples of the same frame.
     ::android::base::Result<int64_t> Capture(I420Image* image, int64_t not_before_ns = 0,
                                              RawFrame* raw = nullptr);
-    // An HDR image is made of several frames. StartHdr() tells the sensor to expose
-    // those after the next one or two differently. Capture() then returns one with the
-    // usual exposure, and FinishHdr() waits for the others and merges them into the
-    // same image. False if that was not possible, which leaves the image as it is.
+    // An HDR image is made of several raw frames, see HdrPlan. StartHdr() tells the sensor
+    // to expose those after the next one or two differently. Capture() then returns one
+    // with the usual exposure, and FinishHdr() waits for the others and makes the same
+    // image of them. False if that was not possible, which leaves it as it is.
     void StartHdr();
     ::android::base::Result<bool> FinishHdr(I420Image* image);
 
@@ -123,7 +124,8 @@ class CaptureStream {
     std::array<float, 4> metering_region_ = {0.0f, 0.0f, 0.0f, 0.0f};
     bool ae_locked_ = false;
     bool still_capture_ = false;
-    bool hdr_started_ = false;
+    // Set between StartHdr() and FinishHdr().
+    std::optional<HdrPlan> hdr_plan_;
     // Differs from the mode's size when a pipeline stage scales.
     Size frame_size_;
     CaptureMode mode_;

@@ -137,10 +137,17 @@ class SoftIsp {
     // renders `out`. Only the GPU can do that. When any of this fails, the image that
     // there already is stays valid.
     bool StartHdr();
+    // The same, but it shows what `frame` does, a shorter exposure in which nothing is
+    // too bright. See MergeHdr().
+    bool StartHdr(const CaptureFormat& format, const CapturedFrame& frame,
+                  const IspOptions& options, double ratio);
     // `options` are those the frame would be processed with, `ratio` is how much more
     // the sensor made of the light in the first image.
     bool MergeHdr(const CaptureFormat& format, const CapturedFrame& frame,
                   const IspOptions& options, double ratio);
+    // The light in the brightest parts of a frame, where 1 is the most it can show.
+    double MeasureBrightest(const CaptureFormat& format, const CapturedFrame& frame,
+                            const IspOptions& options) const;
     // `exposure`: how much brighter than the first image to make it.
     bool FinishHdr(double exposure, I420Image* out);
 
@@ -151,6 +158,9 @@ class SoftIsp {
     const Rect& region() const { return region_; }
 
   private:
+    // Calls `function` with a frame of another exposure.
+    bool ForHdr(const CaptureFormat& format, const CapturedFrame& frame, const IspOptions& options,
+                const std::function<bool(const GpuIsp::Job&)>& function);
     void BuildLuts(const BayerFormat& bayer, double black, const IspParams& params, bool still);
     // Fills `rendering_`, and `gamma_` for the CPU.
     void Develop(const IspParams& params, const IspOptions& options, int frame_width);

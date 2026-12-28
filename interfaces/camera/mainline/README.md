@@ -401,28 +401,33 @@ before it, unless it needs another capture mode.
 ### HDR photos
 
 A still capture with the scene mode `HDR` (and the control mode
-`USE_SCENE_MODE`) is merged from at least five exposures:
+`USE_SCENE_MODE`) is merged from 8 raw frames, and up to 10 in the dark:
 
-1. The first one is an ordinary still, so there is no more shutter lag. It is
-   what the others are aligned to, and the result if anything goes wrong.
-2. The sensor is told to expose the next frames with -2, -4, +1 and +2 EV, one
-   after the other at its usual frame rate. The longer ones are only longer as
-   far as the frame rate allows for it, and never use more gain: in the dark
-   they just have less noise together. Frames between these are merged as well,
-   and an exposure whose frame got lost is repeated once.
-3. `merge`: every frame is aligned to the first one by tiles of 128x128 pixels.
-   What moved, or is too bright for the exposure, does not count. The rest is
-   averaged by how little noise it has.
+1. The first image is an ordinary still, and the result if anything goes wrong.
+2. `HdrPlan` picks the exposures. Where an ordinary frame is too bright for the
+   sensor, the next ones get -4, -3 and -2 EV. The longest of them that shows all
+   of the light is the reference: the photo shows what it does. Two more follow
+   that are as short as the light needs, and the rest gets +2 and +1 EV for the
+   shadows. The longer ones are only longer as far as the frame rate allows for
+   it, and never use more gain: in the dark they just have less noise together.
+   Without anything too bright all of them are for the noise.
+3. `merge`: every frame, and what the preview left of its denoised image, is
+   aligned to the reference by tiles of 128x128 pixels. What moved, or is too
+   bright for the exposure, does not count. The rest is averaged by how little
+   noise it has. As nothing is cut off in the reference, edges and moving things
+   in front of the sky leave no holes in it, but only a little more noise.
 4. `HdrLook` finds out how to show that on an ordinary screen, from a small
-   version of it: the brightest parts have to become darker, shadows brighter,
-   and what a lot of the image consists of, such as a cloudy sky, keeps its
-   contrast. A guided filter keeps this from making halos around edges. `spatial`
-   applies it.
+   version of it: the brightest parts have to become darker, and what a lot of
+   the image consists of, such as a cloudy sky, keeps its contrast. With a lot of
+   contrast everything else gets 5/6 EV darker, shadows less so. A guided filter
+   keeps this from making halos around edges. `spatial` applies it, to every
+   sample where it is in its block, so that edges do not get a colour.
 
-It takes about 0.3 s, in which the preview stands still. An image without
-anything too bright stays as it is, apart from less noise. Photos with the flash
-and those with a `RAW_SENSOR` output are not merged. The AE and AF modes of the
-request stay in use, whatever `ANDROID_CONTROL_SCENE_MODE_OVERRIDES` says.
+It takes as long as the sensor needs for these frames and a few more, up to 1 s
+in the dark, in which the preview stands still. An image without anything too
+bright stays as it is, apart from less noise. Photos with the flash and those
+with a `RAW_SENSOR` output are not merged. The AE and AF modes of the request
+stay in use, whatever `ANDROID_CONTROL_SCENE_MODE_OVERRIDES` says.
 
 ### Calibration
 

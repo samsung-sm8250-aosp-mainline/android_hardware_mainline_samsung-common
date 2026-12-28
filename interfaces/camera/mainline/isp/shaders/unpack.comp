@@ -9,11 +9,12 @@
 layout(local_size_x = 16, local_size_y = 8) in;
 #include "common.glsl"
 // kExposure: a frame of another exposure for HDR. It is needed further around, as
-// it may have moved.
+// it may have moved. kDenoised: takes what was denoised before for such a frame.
 layout(constant_id = 0) const int kMode = 0;
-const int kExposure = 1;
+const int kExposure = 1, kDenoised = 2;
 layout(std430, set = 0, binding = 0) readonly buffer Raw { uint raw[]; };
 layout(set = 2, binding = 1, rgba16f) uniform writeonly mediump image2D mosaic;
+layout(set = 2, binding = 5) uniform sampler2D history;
 layout(set = 2, binding = 8, r16f) uniform writeonly mediump image2D small_new;
 layout(set = 2, binding = 16) uniform sampler2D lens;
 
@@ -29,12 +30,25 @@ uvec4 samples(int offset) {
 
 shared float light[16 * 8];  // of the two blocks of each invocation
 
+float bright(vec4 value) {
+    // Only what both of the exposures show.
+    const vec4 seen =
+            kMode != 0 ? min(value, kComparable * min(p.limit, p.other_limit)) : value;
+    return dot(seen, vec4(0.25));
+}
+
 void main() {
-    const ivec4 work = kMode == kExposure ? p.old_work : p.work;
+    const ivec4 work = kMode != 0 ? p.old_work : p.work;
     const ivec2 block = work.xy + ivec2(gl_GlobalInvocationID.xy) * ivec2(2, 1);
     const int self = int(gl_LocalInvocationIndex);
     light[self] = 0.0;
-    if (block.x < work.z && block.y < work.w) {
+    if (kMode == kDenoised) {
+        for (int i = 0; i < 2 && block.x < work.z && block.y < work.w; ++i) {
+            const vec4 value = texelFetch(history, block + ivec2(i, 0), 0);
+            imageStore(mosaic, block + ivec2(i, 0), value);
+            light[self] += bright(value);
+        }
+    } else if (block.x < work.z && block.y < work.w) {
         const int offset = p.raw_offset + block.y * 2 * p.raw_stride + block.x / 2 * 5;
         const uvec4 top = samples(offset), bottom = samples(offset + p.raw_stride);
         const vec4 gain =
@@ -44,8 +58,7 @@ void main() {
                                          bottom[i * 2 + 1]) - p.black) * gain, p.limit);
             // Below 0 is noise, too: cutting it off would brighten the shadows.
             imageStore(mosaic, block + ivec2(i, 0), value);
-            light[self] += dot(kMode == kExposure ? min(value, kComparable * min(p.limit, 1.0))
-                                                  : value, vec4(0.25));
+            light[self] += bright(value);
         }
     }
     memoryBarrierShared();

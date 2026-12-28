@@ -14,7 +14,7 @@
 #include <cmath>
 #include <iterator>
 #include <string>
-#include <vector>
+#include <utility>
 
 #include <android-base/logging.h>
 #include <android-base/stringprintf.h>
@@ -39,14 +39,9 @@ constexpr int kMaxSkippedFrames = 4;
 // came on, plus its settling time).
 constexpr int kMaxStaleFrames = 30;
 
-// Exposures of an HDR image relative to the first one, that of any other image. Those
-// for the highlights come first: where they are needed, there is nothing in the first
-// one to tell what moved since. The sensor takes them at its usual frame rate, so the
-// longer ones are only longer as far as that allows for it.
-constexpr double kHdrExposures[] = {1.0 / 4, 1.0 / 16, 2.0, 4.0};
-// Frames to wait for them at most: the sensor needs two to change the exposure, and
-// some may get lost.
-constexpr int kMaxHdrFrames = 14;
+// Frames to wait for until an HDR image is complete, at most: the sensor needs two to
+// change the exposure, and some may get lost.
+constexpr int kMaxHdrFrames = 24;
 
 // Shortest time to wait for a frame; some devices take a while to deliver the
 // first one after streaming starts.
@@ -121,7 +116,7 @@ void CaptureStream::Configure(const CaptureMode& mode) {
     requested_interval_ = {};
     interval_ = {};
     last_settings_ = {};
-    hdr_started_ = false;
+    hdr_plan_.reset();
     raw_ = IsIspPixelFormat(mode.fourcc);
     view_ = {};
     image_region_ = {};
@@ -278,75 +273,69 @@ void CaptureStream::SetExposure(IspOptions* options) const {
 }
 
 void CaptureStream::StartHdr() {
-    hdr_started_ = raw_ && isp_3a_.can_bracket();
-    if (hdr_started_) {
-        isp_3a_.StopBracket();
-        isp_3a_.StartBracket({std::begin(kHdrExposures), std::end(kHdrExposures)});
-    }
+    hdr_plan_.reset();
+    if (!raw_ || !isp_3a_.can_bracket()) return;
+    // The last frame of the preview tells what to expect.
+    const IspStats& stats = isp_.stats();
+    hdr_plan_.emplace(stats.valid ? stats.saturated : 1.0, isp_3a_.analogue_gain(),
+                      isp_3a_.params().digital_gain);
+    isp_3a_.StopBracket();
+    isp_3a_.StartBracket(hdr_plan_->exposures());
 }
 
 Result<bool> CaptureStream::FinishHdr(I420Image* image) {
-    if (!hdr_started_) return false;
-    hdr_started_ = false;
+    if (!hdr_plan_.has_value()) return false;
+    HdrPlan plan = *std::exchange(hdr_plan_, std::nullopt);
     const int64_t start = Now(CLOCK_MONOTONIC);
     const double sensitivity = isp_3a_.sensitivity();
     // Only as much as it takes to be useful.
     const double exposure = std::pow(std::min(isp_3a_.held_back(), 2.0), 0.8);
-    if (!isp_.StartHdr()) {
-        isp_3a_.StopBracket();
-        return false;
-    }
     const auto timeout = std::max(
             kMinFrameTimeout, std::chrono::milliseconds(3 * interval_.ToNanoseconds() / 1'000'000));
-    std::vector<double> exposures(std::begin(kHdrExposures), std::end(kHdrExposures));
-    std::vector<double> missing = exposures;
-    // The first exposure of those that it waits for now, and whether one of them came.
-    int first = 0;
-    bool began = false;
     int merged = 0;
+    bool ok = true;
     std::string log;
-    for (int i = 0; i < kMaxHdrFrames; ++i) {
+    for (int i = 0; i < kMaxHdrFrames && ok && !plan.done(); ++i) {
         auto frame = device_->DequeueFrame(timeout);
         if (!frame.ok()) {
             isp_3a_.StopBracket();
             return frame.error();
         }
         isp_3a_.BeginFrame(frame->timestamp_ns, Now(CLOCK_MONOTONIC));
-        const int bracket = isp_3a_.bracket();
-        bool ok = true;
         if (!frame->error) {
-            // Those with the usual exposure have less noise together.
             IspOptions options;
             SetExposure(&options);
             const double ratio = sensitivity / isp_3a_.sensitivity();
-            ok = isp_.MergeHdr(*format_, *frame, options, ratio);
-            merged += ok;
-            if (bracket >= 0) std::erase(missing, exposures[bracket]);
-            log += ::android::base::StringPrintf(" %+.1f", -std::log2(ratio));
+            const size_t planned = plan.exposures().size();
+            const HdrPlan::Use use = plan.Next(isp_3a_.bracket(), [&] {
+                return isp_.MeasureBrightest(*format_, *frame, options) * ratio;
+            });
+            const auto& exposures = plan.exposures();
+            isp_3a_.StartBracket(
+                    {exposures.begin() + static_cast<ptrdiff_t>(planned), exposures.end()});
+            if (use == HdrPlan::Use::kReference) {
+                ok = isp_.StartHdr(*format_, *frame, options, ratio);
+            } else if (use == HdrPlan::Use::kMerge) {
+                ok = (merged > 0 || isp_.StartHdr()) &&
+                     isp_.MergeHdr(*format_, *frame, options, ratio);
+            }
+            if (use != HdrPlan::Use::kSkip) {
+                ++merged;
+                log += ::android::base::StringPrintf(
+                        " %+.1f%s", -std::log2(ratio),
+                        use == HdrPlan::Use::kReference ? " (reference)" : "");
+            }
         }
         if (auto queued = device_->QueueFrame(frame->index); !queued.ok()) {
             if (queued.error().code().value() == ENODEV) return queued.error();
             LOG(WARNING) << queued.error().message();
         }
-        if (!ok) {
-            isp_3a_.StopBracket();
-            return false;
-        }
-        began |= bracket >= first;
-        const bool last = bracket == static_cast<int>(exposures.size()) - 1;
-        if (!last && !(began && bracket < 0)) continue;
-        // Frames can get lost, but not twice in a row.
-        if (missing.empty() || first > 0) break;
-        first = static_cast<int>(exposures.size());
-        began = false;
-        exposures.insert(exposures.end(), missing.begin(), missing.end());
-        isp_3a_.StartBracket(missing);
     }
     isp_3a_.StopBracket();
-    const bool done = merged > 0 && isp_.FinishHdr(exposure, image);
-    LOG(INFO) << device_->Info().name << ": HDR of 0" << log << " EV, " << exposure
-              << " times as bright, in " << (Now(CLOCK_MONOTONIC) - start) / 1'000'000 << " ms"
-              << (done ? "" : ": failed");
+    const bool done = ok && merged > 0 && isp_.FinishHdr(exposure, image);
+    LOG(INFO) << device_->Info().name << ": HDR of " << merged << " frames:" << log << " EV, "
+              << exposure << " times as bright, in " << (Now(CLOCK_MONOTONIC) - start) / 1'000'000
+              << " ms" << (done ? "" : ": failed");
     return done;
 }
 

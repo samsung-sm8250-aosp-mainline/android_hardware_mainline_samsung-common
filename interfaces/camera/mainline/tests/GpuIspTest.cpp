@@ -295,14 +295,15 @@ TEST_F(GpuIspTest, Stills) {
     EXPECT_EQ(image.height(), kHeight);
 }
 
-// Merges five exposures of `scene`, linear light at a position for the frame with
+// Merges exposures of `scene`, linear light at a position for the frame with
 // that index; 1 is where the reference clips.
 class GpuIspHdrTest : public GpuIspTest {
   protected:
     static constexpr double kExposures[] = {1.0 / 4, 1.0 / 16, 2.0, 4.0};
 
+    // With `is_short`, the shortest exposure is the reference.
     void Take(const std::function<double(int, int, int)>& scene, I420Image* plain,
-              I420Image* merged) {
+              I420Image* merged, bool is_short = false) {
         std::mt19937 random(7);
         std::normal_distribution<double> noise(0.0, 1.0);
         int index = 0;
@@ -316,7 +317,12 @@ class GpuIspHdrTest : public GpuIspTest {
         fill(1.0);
         ASSERT_TRUE(gpu_.Process(format_, frame_, {}, plain, {.still_gain = 1.0}));
         ASSERT_TRUE(gpu_.uses_gpu());
-        ASSERT_TRUE(gpu_.StartHdr());
+        if (is_short) {
+            fill(1.0 / 16);
+            ASSERT_TRUE(gpu_.StartHdr(format_, frame_, {}, 16.0));
+        } else {
+            ASSERT_TRUE(gpu_.StartHdr());
+        }
         for (const double exposure : kExposures) {
             fill(exposure);
             ASSERT_TRUE(gpu_.MergeHdr(format_, frame_, {}, 1.0 / exposure));
@@ -350,9 +356,48 @@ TEST_F(GpuIspHdrTest, ShowsWhatWasTooBright) {
         last = level;
     }
     EXPECT_LE(last, 235.0);
-    // The wall gets a little brighter at most.
-    EXPECT_GE(Mean(merged, 150, 180), Mean(plain, 150, 180) - 1.0);
-    EXPECT_LE(Mean(merged, 150, 180), Mean(plain, 150, 180) + 25.0);
+    // The wall gets a little darker, but not black.
+    EXPECT_GE(Mean(merged, 150, 180), Mean(plain, 150, 180) - 25.0);
+    EXPECT_LE(Mean(merged, 150, 180), Mean(plain, 150, 180));
+}
+
+TEST_F(GpuIspHdrTest, NoHolesInTheSky) {
+    // Branches in front of a bright sky that are elsewhere in every frame.
+    const auto left = [](int index) { return 60 + index * 90; };
+    I420Image plain, merged;
+    Take([&](int x, int,
+             int index) { return x >= left(index) && x < left(index) + 24 ? 0.1 : 8.0; },
+         &plain, &merged, true);
+    if (HasFatalFailure() || IsSkipped()) return;
+    const double sky = Mean(merged, 20, 180);
+    EXPECT_LE(sky, 235.0);
+    for (int x = 20; x < kWidth - 20; x += 6) {
+        // Only where the reference shows one, which is the second frame.
+        const bool branch = x + 6 > left(1) - 6 && x < left(1) + 30;
+        if (!branch) EXPECT_NEAR(Mean(merged, x, 180, 6), sky, 3.0) << x;
+    }
+    EXPECT_LE(Mean(merged, left(1) + 9, 180, 6), sky - 60.0);
+}
+
+TEST_F(GpuIspHdrTest, EdgesHaveNoColor) {
+    // From a wall to the sky, within a few pixels.
+    I420Image plain, merged;
+    Take(
+            [](int x, int y, int) {
+                const double from = std::clamp((x + 0.3 * y - 370.0) / 6.0 + 0.5, 0.0, 1.0);
+                return 0.1 + 7.9 * from * from * (3.0 - 2.0 * from);
+            },
+            &plain, &merged, true);
+    if (HasFatalFailure() || IsSkipped()) return;
+    int most = 0;
+    for (int y = 20; y < kHeight / 2 - 20; ++y) {
+        for (int x = 20; x < kWidth / 2 - 20; ++x) {
+            const int at = y * merged.uv_stride() + x;
+            most = std::max({most, std::abs(merged.u()[at] - 128), std::abs(merged.v()[at] - 128)});
+        }
+    }
+    // An ordinary photo of such an edge has as much.
+    EXPECT_LE(most, 14);
 }
 
 TEST_F(GpuIspHdrTest, KeepsOrdinaryScenes) {
@@ -380,6 +425,30 @@ TEST_F(GpuIspHdrTest, NoGhosts) {
     for (int index = 0; index < 5; ++index) {
         const int x = 60 + index * 110 + 29;
         EXPECT_NEAR(Mean(merged, x, 169), Mean(plain, x, 169), 4.0) << index;
+    }
+}
+
+TEST_F(GpuIspHdrTest, NoGhostsInTheDark) {
+    // The same with little contrast, where the reference has next to no light: they
+    // differ by less than a level of the sensor, and there is more noise than that.
+    const auto left = [](int index) { return 60 + index * 90; };
+    I420Image plain, merged;
+    Take(
+            [&](int x, int y, int index) {
+                if (y < 40) return 8.0;
+                const bool inside = x >= left(index) && x < left(index) + 80 && y >= 140 && y < 260;
+                return inside ? 0.04 : 0.03;
+            },
+            &plain, &merged, true);
+    if (HasFatalFailure() || IsSkipped()) return;
+    const double wall = Mean(merged, 20, 180, 30);
+    for (int index = 0; index < 6; ++index) {
+        const double here = Mean(merged, left(index) + 25, 180, 30);
+        if (index == 1) {
+            EXPECT_GE(here, wall + 5.0);
+        } else {
+            EXPECT_NEAR(here, wall, 1.5) << index;
+        }
     }
 }
 

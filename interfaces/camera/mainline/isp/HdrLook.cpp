@@ -44,6 +44,9 @@ constexpr double kShadows = kKnee;
 constexpr double kShadowPower = 0.32;
 constexpr double kDeepShadowPower = 0.15;
 constexpr double kShadowStops = 1.1;
+// With a lot of contrast, all but the brightest parts get darker again by so many stops:
+// five steps of the exposure compensation. That leaves the sky more contrast, too.
+constexpr double kDarker = 5.0 / 6.0;
 // Stops beyond an ordinary image that are a lot of contrast.
 constexpr double kManyStops = 1.5;
 
@@ -89,6 +92,7 @@ std::array<double, HdrLook::kSteps> MakeCurve(const std::array<double, HdrLook::
     const double stops = std::log2(top);
     const double much = std::clamp(stops / kManyStops, 0.0, 1.0);
     const double knee = std::log2(kKnee);
+    const double darker = kDarker * much;
     const double first = HdrLook::kFirst + std::log2(exposure);
 
     // The stops between the knee and the top have to fit in fewer. Those that a lot of
@@ -122,11 +126,11 @@ std::array<double, HdrLook::kSteps> MakeCurve(const std::array<double, HdrLook::
                 const double dark = std::max(std::log2(kShadows) - light, 0.0);
                 const double lift =
                         kShadowPower * dark + kDeepShadowPower * std::max(dark - 1.0, 0.0);
-                curve[i] = light + std::min(lift, kShadowStops) * much;
+                curve[i] = light + std::min(lift, kShadowStops) * much - darker;
                 continue;
             }
             const double from = std::max(light - kStep, knee);
-            if (i == 0 || light - kStep <= knee) value = knee;
+            if (i == 0 || light - kStep <= knee) value = knee - darker;
             const double most =
                     1.0 + kSkyContrast * much * std::clamp(light - knee - 1.0, 0.0, 1.0);
             value += (light - from) * std::min(scale * weights[i], most);

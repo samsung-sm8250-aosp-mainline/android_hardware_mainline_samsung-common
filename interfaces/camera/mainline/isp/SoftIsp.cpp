@@ -44,6 +44,10 @@ constexpr double kGpuShare = 0.8;
 constexpr double kMinCutScale = 0.94;
 // Rows of blocks to measure the sharpness in.
 constexpr int kMaxSharpnessRows = 400;
+// The brightest parts of a frame: the share of it that may be brighter, and the pixels
+// from one block that is looked at to the next one.
+constexpr double kBrightestShare = 0.001;
+constexpr int kBrightestStep = 16;
 
 int Reflect(int i, int n) {
     return i < 0 ? -i : i >= n ? 2 * n - 2 - i : i;
@@ -397,8 +401,21 @@ bool SoftIsp::StartHdr() {
     return uses_gpu() && gpu_->StartHdr();
 }
 
+bool SoftIsp::StartHdr(const CaptureFormat& format, const CapturedFrame& frame,
+                       const IspOptions& options, double ratio) {
+    return ForHdr(format, frame, options,
+                  [&](const GpuIsp::Job& job) { return gpu_->StartHdr(job, ratio); });
+}
+
 bool SoftIsp::MergeHdr(const CaptureFormat& format, const CapturedFrame& frame,
                        const IspOptions& options, double ratio) {
+    return ForHdr(format, frame, options,
+                  [&](const GpuIsp::Job& job) { return gpu_->MergeHdr(job, ratio); });
+}
+
+bool SoftIsp::ForHdr(const CaptureFormat& format, const CapturedFrame& frame,
+                     const IspOptions& options,
+                     const std::function<bool(const GpuIsp::Job&)>& function) {
     const auto source = MakeSource(format, frame, options.analogue_gain);
     if (!source.has_value() || !uses_gpu() || frame.planes[0].dmabuf < 0) return false;
     static const Tuning kNeutral;
@@ -415,7 +432,30 @@ bool SoftIsp::MergeHdr(const CaptureFormat& format, const CapturedFrame& frame,
     job.black = source->black;
     job.white = source->white;
     job.rendering = &noise;
-    return gpu_->MergeHdr(job, ratio);
+    return function(job);
+}
+
+double SoftIsp::MeasureBrightest(const CaptureFormat& format, const CapturedFrame& frame,
+                                 const IspOptions& options) const {
+    const auto source = MakeSource(format, frame, options.analogue_gain);
+    if (!source.has_value()) return 1.0;
+    std::vector<int> values;
+    values.reserve(ChunkCount(source->height, kBrightestStep) *
+                   static_cast<size_t>(ChunkCount(source->width, kBrightestStep)));
+    for (int y = 0; y + 1 < source->height; y += kBrightestStep) {
+        const uint8_t* const top = source->data + static_cast<size_t>(y) * source->stride;
+        const uint8_t* const bottom = top + source->stride;
+        for (int x = 0; x + 1 < source->width; x += kBrightestStep) {
+            values.push_back(std::max(
+                    {SampleAt(source->bayer, top, x), SampleAt(source->bayer, top, x + 1),
+                     SampleAt(source->bayer, bottom, x), SampleAt(source->bayer, bottom, x + 1)}));
+        }
+    }
+    if (values.empty()) return 1.0;
+    const auto nth = values.end() - 1 -
+                     static_cast<ptrdiff_t>(static_cast<double>(values.size()) * kBrightestShare);
+    std::nth_element(values.begin(), nth, values.end());
+    return std::max(*nth - source->black, 0.0) / (source->white - source->black);
 }
 
 bool SoftIsp::FinishHdr(double exposure, I420Image* out) {

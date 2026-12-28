@@ -72,10 +72,12 @@ enum Pass {
     kScaleEnlarge,
     // For HDR.
     kUnpackExposure,
+    kUnpackDenoised,
     kMotionExposure,
     kLevelExposure,
     kMergeStart,
     kMergeAdd,
+    kMergeAddDenoised,
     kMergeMeasure,
     kLook,
     kSpatialHdr,
@@ -144,6 +146,10 @@ struct Params {
     float limit;
     float ratio;
     float depth;
+    float other_limit;
+    float other_ratio;
+    int32_t single;
+    int32_t unused;
     float other_shot[4];
     float other_read[4];
     float ccm[3][4];
@@ -151,7 +157,7 @@ struct Params {
     float lens[Rendering::kLensPoints][4];
     float look[HdrLook::kSteps / 4][4];
 };
-static_assert(sizeof(Params) == 64 + 32 + 16 + 64 + 16 + 32 + 32 + 48 + 32 +
+static_assert(sizeof(Params) == 64 + 32 + 16 + 64 + 16 + 32 + 16 + 32 + 48 + 32 +
                                         16 * Rendering::kLensPoints + 4 * HdrLook::kSteps);
 
 #define VK_INSTANCE_FUNCTIONS(F)              \
@@ -356,25 +362,43 @@ class VulkanIsp : public GpuIsp {
     }
 
     bool StartHdr() override {
-        if (!can_start_hdr_ || submitted_) return false;
-        const Size blocks = {reference_.frame.width / 2, reference_.frame.height / 2};
-        const Size& small = small_new_.size;
-        // The parts of the last job that are still needed are not written meanwhile:
-        // they also are the history of the next one.
-        if (!EnsureImage(&merged_, kMosaicFormat, blocks) ||
-            !EnsureImage(&worth_, kSmallFormat, blocks) ||
-            !EnsureImage(&small_merged_, kMosaicFormat, small) ||
-            !EnsureImage(&look_, kMosaicFormat, small)) {
-            return false;
-        }
-        WriteHdrSet();
-        const Layout layout(reference_);
-        FillParams(reference_, layout);
+        if (!PrepareHdr(false)) return false;
+        hdr_reference_ = ExposureOf(reference_, reference_, 1.0);
+        FillHdrParams();
         if (!Begin()) return false;
         BindImages(hdr_set_);
         StartWriting(merged_);
         StartWriting(worth_);
         DispatchWork(kMergeStart);
+        return End() && Wait();
+    }
+
+    bool StartHdr(const Job& job, double ratio) override {
+        if (ratio <= 0.0 || !(job.frame == reference_.frame) || !PrepareHdr(true)) return false;
+        const VkDescriptorSet input = InputSet(job);
+        if (input == VK_NULL_HANDLE) return false;
+        hdr_reference_ = ExposureOf(reference_, job, ratio);
+        FillHdrParams();
+        SetRaw(job);
+        if (!Begin()) return false;
+        BindImages(base_set_);
+        Bind(0, input);
+        UnpackExposure(kUnpackExposure, base_);
+        BindImages(hdr_set_);
+        StartWriting(merged_);
+        StartWriting(worth_);
+        DispatchWork(kMergeStart);
+        if (!End() || !Wait()) return false;
+
+        // What was denoised has a lot less noise.
+        FillHdrParams();
+        SetFrame(ExposureOf(reference_, reference_, 1.0));
+        std::copy(old_work_.begin(), old_work_.end(), params_->old_work);
+        if (!Begin()) return false;
+        BindImages(image_sets_[turn_]);
+        UnpackExposure(kUnpackDenoised, mosaic_);
+        BindImages(hdr_set_);
+        AddExposure(kMergeAddDenoised);
         return End() && Wait();
     }
 
@@ -384,55 +408,20 @@ class VulkanIsp : public GpuIsp {
         }
         const VkDescriptorSet input = InputSet(job);
         if (input == VK_NULL_HANDLE) return false;
-        FillParams(reference_, Layout(reference_));
-        Params& p = *params_;
-        std::copy(std::begin(p.shot), std::end(p.shot), p.other_shot);
-        std::copy(std::begin(p.read), std::end(p.read), p.other_read);
-        p.black = static_cast<float>(job.black);
-        p.raw_stride = static_cast<int32_t>(job.stride);
-        p.raw_offset = static_cast<int32_t>(job.offset);
-        p.ratio = static_cast<float>(ratio);
-        const auto& gains = reference_.gains;
-        // The least that is too bright for one of the colours.
-        p.limit = static_cast<float>(ratio * std::min({gains[0], gains[1], gains[2]}));
-        for (int i = 0; i < 4; ++i) {
-            const double gain =
-                    ratio * gains[ColorOf(reference_.bayer, i)] / (job.white - job.black);
-            p.gain[i] = static_cast<float>(gain);
-            p.shot[i] = static_cast<float>(job.rendering->noise_shot * gain);
-            p.read[i] = static_cast<float>(job.rendering->noise_read * gain * gain);
-        }
-        const int32_t blocks[] = {job.frame.width / 2, job.frame.height / 2};
-        for (int i = 0; i < 2; ++i) {
-            p.old_work[i] = std::max(p.work[i] - kHdrMargin, 0);
-            p.old_work[i + 2] = std::min(p.work[i + 2] + kHdrMargin, blocks[i]);
-        }
-
+        FillHdrParams();
+        SetFrame(ExposureOf(reference_, job, ratio));
+        SetRaw(job);
         if (!Begin()) return false;
         BindImages(hdr_set_);
         Bind(0, input);
-        StartWriting(mosaic_);
-        StartWriting(small_new_);
-        Dispatch(kUnpackExposure, Groups(p.old_work[2] - p.old_work[0], 32),
-                 Groups(p.old_work[3] - p.old_work[1], 8));
-        StopWriting(mosaic_);
-        StopWriting(small_new_);
-        StartWriting(motion_);
-        DispatchMotion(kMotionExposure);
-        // It also changes some of what it reads.
-        Barrier(motion_, VK_ACCESS_SHADER_WRITE_BIT,
-                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
-        Dispatch(kLevelExposure, 1, 1);
-        StopWriting(motion_);
-        ContinueWriting(merged_);
-        ContinueWriting(worth_);
-        DispatchWork(kMergeAdd);
+        UnpackExposure(kUnpackExposure, mosaic_);
+        AddExposure(kMergeAdd);
         return End() && Wait();
     }
 
     bool MeasureHdr(HdrLight* light) override {
         if (!can_start_hdr_ || submitted_) return false;
-        FillParams(reference_, Layout(reference_));
+        FillHdrParams();
         light->size = SmallWork();
         const size_t count = static_cast<size_t>(light->size.Area());
         // Room for the answer.
@@ -457,7 +446,7 @@ class VulkanIsp : public GpuIsp {
         const Layout layout(reference_);
         Output* const output = FreeOutput(layout.size());
         if (output == nullptr) return false;
-        FillParams(reference_, layout);
+        FillHdrParams();
         const Size small = SmallWork();
         const size_t bytes = look.around.size() * sizeof(look.around[0]);
         if (!(look.size == small) || look.around.size() != static_cast<size_t>(small.Area()) ||
@@ -602,10 +591,10 @@ class VulkanIsp : public GpuIsp {
         Size size;
     };
 
-    std::array<Image*, 15> Images() {
-        return {&mosaic_,   &developed_, &denoised_[0], &denoised_[1],  &count_[0],
-                &count_[1], &small_new_, &small_[0],    &small_[1],     &motion_,
-                &lens_,     &merged_,    &worth_,       &small_merged_, &look_};
+    std::array<Image*, 16> Images() {
+        return {&mosaic_,    &developed_,    &denoised_[0], &denoised_[1], &count_[0], &count_[1],
+                &small_new_, &small_[0],     &small_[1],    &motion_,      &lens_,     &merged_,
+                &worth_,     &small_merged_, &look_,        &base_};
     }
 
     static int ColorOf(const BayerFormat& bayer, int position) {
@@ -676,6 +665,112 @@ class VulkanIsp : public GpuIsp {
         }
     }
 
+    // How a frame for an HDR image shows light, in the brightness of the last job.
+    struct Exposure {
+        float ratio;
+        float limit;
+        float black;
+        std::array<float, 4> gain;
+        std::array<float, 4> shot;
+        std::array<float, 4> read;
+    };
+
+    // `job` got 1 / `ratio` of the light that `like` did.
+    static Exposure ExposureOf(const Job& like, const Job& job, double ratio) {
+        Exposure result;
+        const auto& gains = like.gains;
+        result.ratio = static_cast<float>(ratio);
+        // The least that is too bright for one of the colours.
+        result.limit =
+                &job == &like
+                        ? 1.0f
+                        : static_cast<float>(ratio * std::min({gains[0], gains[1], gains[2]}));
+        result.black = static_cast<float>(job.black);
+        for (int i = 0; i < 4; ++i) {
+            const double gain = ratio * gains[ColorOf(like.bayer, i)] / (job.white - job.black);
+            result.gain[i] = static_cast<float>(gain);
+            result.shot[i] = static_cast<float>(job.rendering->noise_shot * gain);
+            result.read[i] = static_cast<float>(job.rendering->noise_read * gain * gain);
+        }
+        return result;
+    }
+
+    // The frame that the next passes are about.
+    void SetFrame(const Exposure& exposure) {
+        Params& p = *params_;
+        p.ratio = exposure.ratio;
+        p.limit = exposure.limit;
+        p.black = exposure.black;
+        std::copy(exposure.gain.begin(), exposure.gain.end(), p.gain);
+        std::copy(exposure.shot.begin(), exposure.shot.end(), p.shot);
+        std::copy(exposure.read.begin(), exposure.read.end(), p.read);
+    }
+
+    void SetRaw(const Job& job) {
+        Params& p = *params_;
+        p.raw_stride = static_cast<int32_t>(job.stride);
+        p.raw_offset = static_cast<int32_t>(job.offset);
+        const int32_t blocks[] = {job.frame.width / 2, job.frame.height / 2};
+        for (int i = 0; i < 2; ++i) {
+            p.old_work[i] = std::max(p.work[i] - kHdrMargin, 0);
+            p.old_work[i + 2] = std::min(p.work[i + 2] + kHdrMargin, blocks[i]);
+        }
+    }
+
+    // About the reference, until SetFrame().
+    void FillHdrParams() {
+        FillParams(reference_, Layout(reference_));
+        SetFrame(hdr_reference_);
+        Params& p = *params_;
+        p.single = hdr_single_;
+        p.other_ratio = hdr_reference_.ratio;
+        p.other_limit = hdr_reference_.limit;
+        std::copy(std::begin(p.shot), std::end(p.shot), p.other_shot);
+        std::copy(std::begin(p.read), std::end(p.read), p.other_read);
+    }
+
+    // `single` when a frame of its own is the reference.
+    bool PrepareHdr(bool single) {
+        if (!can_start_hdr_ || submitted_) return false;
+        const Size blocks = {reference_.frame.width / 2, reference_.frame.height / 2};
+        const Size& small = small_new_.size;
+        // The parts of the last job that are still needed are not written meanwhile:
+        // they also are the history of the next one.
+        if (!EnsureImage(&merged_, kMosaicFormat, blocks) ||
+            !EnsureImage(&worth_, kSmallFormat, blocks) ||
+            !EnsureImage(&small_merged_, kMosaicFormat, small) ||
+            !EnsureImage(&look_, kMosaicFormat, small) ||
+            (single && !EnsureImage(&base_, kMosaicFormat, blocks))) {
+            return false;
+        }
+        hdr_single_ = single;
+        WriteHdrSet();
+        return true;
+    }
+
+    void UnpackExposure(Pass pass, const Image& to) {
+        const auto& work = params_->old_work;
+        StartWriting(to);
+        StartWriting(small_new_);
+        Dispatch(pass, Groups(work[2] - work[0], 32), Groups(work[3] - work[1], 8));
+        StopWriting(to);
+        StopWriting(small_new_);
+    }
+
+    // Merges what was unpacked to `mosaic_`.
+    void AddExposure(Pass pass) {
+        StartWriting(motion_);
+        DispatchMotion(kMotionExposure);
+        // It also changes some of what it reads.
+        Barrier(motion_, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
+        Dispatch(kLevelExposure, 1, 1);
+        StopWriting(motion_);
+        ContinueWriting(merged_);
+        ContinueWriting(worth_);
+        DispatchWork(pass);
+    }
+
     // The history is the reference, a new frame one of another exposure, and what is
     // denoised after that the merged image.
     void WriteHdrSet() {
@@ -683,7 +778,7 @@ class VulkanIsp : public GpuIsp {
         const Image* images[kBindingCount] = {};
         images[kMosaicOut] = images[kMosaicIn] = &mosaic_;
         images[kDenoisedIn] = &merged_;
-        images[kHistoryIn] = &denoised_[last];
+        images[kHistoryIn] = hdr_single_ ? &base_ : &denoised_[last];
         images[kOldCountIn] = &count_[last];
         images[kSmallNewOut] = images[kSmallNewIn] = &small_new_;
         images[kSmallDenoisedOut] = images[kSmallDenoisedIn] = &small_merged_;
@@ -696,6 +791,10 @@ class VulkanIsp : public GpuIsp {
         images[kWorth] = &worth_;
         images[kLookOut] = images[kLookIn] = &look_;
         WriteSet(hdr_set_, images);
+        if (!hdr_single_) return;
+        images[kMosaicOut] = &base_;
+        images[kMosaicIn] = nullptr;
+        WriteSet(base_set_, images);
     }
 
     // Leaves out those that are null.
@@ -744,8 +843,8 @@ class VulkanIsp : public GpuIsp {
         p.uv_stride = layout.uv_stride;
         p.u_offset = static_cast<int32_t>(layout.y_size);
         p.v_offset = static_cast<int32_t>(layout.y_size + layout.uv_size);
-        p.limit = 1.0f;
-        p.ratio = 1.0f;
+        p.limit = p.other_limit = 1.0f;
+        p.ratio = p.other_ratio = 1.0f;
         // Whole pixels of the small images.
         const int32_t blocks[] = {job.frame.width / 2, job.frame.height / 2};
         const int32_t from[] = {job.region.x / 2, job.region.y / 2};
@@ -1039,9 +1138,9 @@ class VulkanIsp : public GpuIsp {
         }
         const VkDescriptorPoolSize sizes[] = {
                 {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxInputs + kOutputs + 1},
-                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3},
-                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * kBindingCount},
-                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * kBindingCount}};
+                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
+                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * kBindingCount},
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * kBindingCount}};
         auto pool = Make<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
         pool.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
         pool.maxSets = kMaxInputs + kOutputs + kExtraSets;
@@ -1052,7 +1151,9 @@ class VulkanIsp : public GpuIsp {
         for (auto& set : image_sets_) {
             if (!AllocateSet(set_layouts_[2], &set)) return false;
         }
-        if (!AllocateSet(set_layouts_[2], &hdr_set_)) return false;
+        if (!AllocateSet(set_layouts_[2], &hdr_set_) || !AllocateSet(set_layouts_[2], &base_set_)) {
+            return false;
+        }
         if (!CreateParams()) return false;
 
         auto layout =
@@ -1107,10 +1208,12 @@ class VulkanIsp : public GpuIsp {
                 {kScaleShader, sizeof(kScaleShader), 1},
                 {kScaleShader, sizeof(kScaleShader), 2},
                 {kUnpackShader, sizeof(kUnpackShader), 1},
+                {kUnpackShader, sizeof(kUnpackShader), 2},
                 {kMotionShader, sizeof(kMotionShader), 1},
                 {kLevelShader, sizeof(kLevelShader), 1},
                 {kMergeShader, sizeof(kMergeShader), 0},
                 {kMergeShader, sizeof(kMergeShader), 1},
+                {kMergeShader, sizeof(kMergeShader), 3},
                 {kMergeShader, sizeof(kMergeShader), 2},
                 {kLookShader, sizeof(kLookShader), 0},
                 {kSpatialShader, sizeof(kSpatialShader), 2}};
@@ -1468,7 +1571,7 @@ class VulkanIsp : public GpuIsp {
             kRead,  // look
     };
     // One for every other frame, that for HDR, and `exchange_`.
-    static constexpr uint32_t kExtraSets = 4;
+    static constexpr uint32_t kExtraSets = 5;
 
 #define DECLARE(name) PFN_vk##name vk##name = nullptr;
     VK_INSTANCE_FUNCTIONS(DECLARE)
@@ -1506,13 +1609,18 @@ class VulkanIsp : public GpuIsp {
     Image merged_;
     Image worth_;
     Image small_merged_;
+    // The reference, when that is not what was denoised last.
+    Image base_;
     Image look_;
     std::array<VkDescriptorSet, 2> image_sets_ = {};
     VkDescriptorSet hdr_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet base_set_ = VK_NULL_HANDLE;  // to unpack `base_`
     // The last job, without its buffer being of use any more.
     Job reference_;
     Rendering reference_rendering_;
     bool can_start_hdr_ = false;
+    bool hdr_single_ = false;
+    Exposure hdr_reference_ = {};
     VkBuffer params_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory params_memory_ = VK_NULL_HANDLE;
     Params* params_ = nullptr;

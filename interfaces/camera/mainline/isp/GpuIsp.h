@@ -72,6 +72,9 @@ class GpuIsp {
     // after merging it with frames of other exposures. Each of these waits for the
     // GPU, and is false when it failed.
     virtual bool StartHdr() = 0;
+    // The same, but it shows what `job` does, a shorter exposure in which nothing is too
+    // bright: where something moved, that is what is left. See MergeHdr().
+    virtual bool StartHdr(const Job& job, double ratio) = 0;
     // Only the buffer, the levels and the noise of `job` matter. `ratio` is how much
     // more the sensor made of the light in the last job.
     virtual bool MergeHdr(const Job& job, double ratio) = 0;

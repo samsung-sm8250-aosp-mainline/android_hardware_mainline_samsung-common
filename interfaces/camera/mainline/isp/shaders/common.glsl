@@ -45,8 +45,12 @@ layout(std140, set = 2, binding = 0) uniform Params {
                       // brighten before
     float fade;       // 1 / the brightness from which on colour is not just noise
     float limit;      // the most light a frame shows; more is white
-    float ratio;      // HDR: how much more light the reference got than the frame
+    float ratio;      // HDR: how much more light an ordinary frame got than this one
     float depth;      // how much darker colours get than grey, in linear light
+    float other_limit;  // HDR: limit and ratio of the reference
+    float other_ratio;
+    int single;       // HDR: the reference is one frame, not what was denoised
+    int unused;
     vec4 other_shot;  // HDR: shot and read, of the reference
     vec4 other_read;
     vec4 ccm[3];      // rows
