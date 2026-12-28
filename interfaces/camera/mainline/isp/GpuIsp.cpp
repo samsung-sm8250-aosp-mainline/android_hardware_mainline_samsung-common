@@ -123,11 +123,15 @@ struct Params {
     float saturation;
     float sharpen;
     float smoothing;
+    float veil[4];
+    float fade;
+    float unused[3];
     float ccm[3][4];
     float tone[2][4];
     float lens[Rendering::kLensPoints][4];
 };
-static_assert(sizeof(Params) == 64 + 32 + 16 + 64 + 16 + 48 + 32 + 16 * Rendering::kLensPoints);
+static_assert(sizeof(Params) ==
+              64 + 32 + 16 + 64 + 16 + 32 + 48 + 32 + 16 * Rendering::kLensPoints);
 
 #define VK_INSTANCE_FUNCTIONS(F)              \
     F(DestroyInstance)                        \
@@ -320,6 +324,7 @@ class VulkanIsp : public GpuIsp {
             limited_size_ = job.output;
         }
         const int effort = job.budget_ms > 0.0 ? effort_ : kMaxEffort;
+        params_->fade = FadeColor(job, effort);
         RecordDenoising(effort);
         if (!direct) {
             StartWriting(developed_);
@@ -391,6 +396,10 @@ class VulkanIsp : public GpuIsp {
     static constexpr int kFirstFrames = 20;
     // Beyond this share of the budget, a step less is not enough.
     static constexpr double kMuchTooSlow = 1.4;
+    // Noise after denoising with an effort, about, and how much brighter than it
+    // what has a colour is.
+    static constexpr double kNoiseLeft[] = {1.0, 0.45, 0.25, 0.2};
+    static constexpr double kFadeSigmas = 3.0;
     // About what the full effort takes on an Adreno 650 while it also has to
     // draw the preview. Only a start, so that a stream does not begin with the
     // slow frames that it takes to find out.
@@ -601,8 +610,24 @@ class VulkanIsp : public GpuIsp {
         p.saturation = static_cast<float>(job.saturation);
         p.sharpen = look.sharpen;
         p.smoothing = look.smoothing;
+        // White stays white.
+        const double open = 1.0 / (1.0 - std::max({job.veil[0], job.veil[1], job.veil[2], 0.0}));
+        for (int i = 0; i < 3; ++i) p.veil[i] = static_cast<float>(job.veil[i] * open);
+        p.veil[3] = static_cast<float>(open);
         for (int i = 0; i < 9; ++i) p.ccm[i / 3][i % 3] = static_cast<float>(look.ccm[i]);
         for (int i = 0; i < 7; ++i) p.tone[i / 4][i % 4] = static_cast<float>(look.tone[i]);
+    }
+
+    // One over the brightness from which on colour is more than noise, in linear
+    // light.
+    static float FadeColor(const Job& job, int effort) {
+        const double gain = job.gains[1] / (job.white - job.black);
+        const double left = kNoiseLeft[effort] * kNoiseLeft[effort] * kFadeSigmas * kFadeSigmas;
+        const double shot = left * job.rendering->noise_shot * gain;
+        const double read = left * job.rendering->noise_read * gain * gain;
+        // Where it is this many times the noise.
+        const double from = (shot + std::sqrt(shot * shot + 4.0 * read)) / 2.0;
+        return static_cast<float>(1.0 / std::clamp(from, 1e-3, 1.0));
     }
 
     // From the raw frame to the denoised mosaic.

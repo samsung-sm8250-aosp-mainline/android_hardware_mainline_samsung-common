@@ -130,6 +130,20 @@ TEST(TuningTest, Readout) {
     EXPECT_DOUBLE_EQ(tuning->ReadoutMs(1134, 30.0), 0.0);
 }
 
+TEST(TuningTest, Saturation) {
+    const auto tuning = Tuning::Parse("saturation 1.5\n");
+    ASSERT_NE(tuning, nullptr);
+    const auto ccm = tuning->Render(1.5, 1.5, 1.0, 1.0).ccm;
+    // Grey stays grey, and the brightness of colours the same.
+    for (int row = 0; row < 3; ++row) {
+        EXPECT_NEAR(ccm[3 * row] + ccm[3 * row + 1] + ccm[3 * row + 2], 1.0, 1e-9);
+    }
+    EXPECT_NEAR(0.2126 * ccm[0] + 0.7152 * ccm[3] + 0.0722 * ccm[6], 0.2126, 1e-9);
+    EXPECT_NEAR(ccm[0] - ccm[3], 1.5, 1e-9);
+    // Not of noise.
+    EXPECT_NEAR(tuning->Render(1.5, 1.5, 16.0, 64.0).ccm[0], 1.0, 1e-9);
+}
+
 TEST(TuningTest, RejectsBadFiles) {
     for (const std::string& text : {
                  std::string("whatever 1\n"),
@@ -151,6 +165,7 @@ TEST(TuningTest, RejectsBadFiles) {
                  std::string("white 3000 0 0.4\n"),
                  // Longer than the frame.
                  std::string("readout 3024 30 40\n"),
+                 std::string("saturation 9\n"),
                  // Not all colours, an unknown one, and an absurd gain.
                  Lens("red", "2000 9000", "2"),
                  Lens("pink", "2000 9000", "2"),

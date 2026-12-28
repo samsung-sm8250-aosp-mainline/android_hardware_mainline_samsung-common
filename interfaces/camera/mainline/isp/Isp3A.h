@@ -102,6 +102,7 @@ class Isp3A {
 
     void UpdateExposure(const IspStats& stats, double seconds);
     void UpdateWhiteBalance(const IspStats& stats, double seconds);
+    void UpdateBlackPoint(const IspStats& stats, double seconds);
     // The colour of the light as (red, blue) gains, and how sure that is, 0-1.
     std::optional<std::array<double, 3>> FindWhite(const IspStats& stats) const;
     // Tells the sensor to expose for `total_`.
@@ -123,6 +124,7 @@ class Isp3A {
     bool awb_started_ = false;
     bool awb_moving_ = false;
     double awb_seconds_ = 0.0;  // since the last time
+    bool black_started_ = false;
     bool spot_ = false;
     bool converged_ = false;
 

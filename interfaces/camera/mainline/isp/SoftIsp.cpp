@@ -35,6 +35,8 @@ constexpr int kMaxZoneClipped = 3;
 // nothing about the colour of white.
 constexpr double kZoneMin = 0.003;
 constexpr double kZoneMinNoise = 5.0;
+// Share of the zones that are the darkest parts.
+constexpr double kDarkZones = 0.005;
 // Of the time between two frames, for the GPU. The rest is for the copies.
 constexpr double kGpuShare = 0.8;
 // Down to this scale the edges are cut off instead, on the GPU: that is faster,
@@ -227,20 +229,27 @@ void SoftIsp::BuildLuts(const BayerFormat& bayer, double black, const IspParams&
     const int white = size - 1;
     const double gains[4] = {params.red_gain * params.digital_gain, params.digital_gain,
                              params.digital_gain, params.blue_gain * params.digital_gain};
+    // White stays white.
+    const double open =
+            1.0 / (1.0 - std::max({params.black[0], params.black[1], params.black[2], 0.0}));
     for (int color = 0; color < 4; ++color) {
         const double scale = gains[color] / (white - black);
+        const double veil = params.black[(color + 1) / 2];
+        const auto light = [&](int value) {
+            return MapHighlight(((value - black) * scale - veil) * open, still);
+        };
         if (has_ccm_) {
             auto& lut = linear_luts_[color];
             lut.resize(size);
             for (int value = 0; value < size; ++value) {
-                const double linear = MapHighlight((value - black) * scale, still);
+                const double linear = light(value);
                 lut[value] = static_cast<uint16_t>(std::lround(linear * 65535.0));
             }
         } else {
             auto& lut = luts_[color];
             lut.resize(size);
             for (int value = 0; value < size; ++value) {
-                const double linear = MapHighlight((value - black) * scale, still);
+                const double linear = light(value);
                 lut[value] = gamma_[static_cast<size_t>(linear * (gamma_.size() - 1) + 0.5)];
             }
         }
@@ -477,6 +486,7 @@ bool SoftIsp::SubmitToGpu(const Source& source, const CapturedFrame::Plane& plan
             .white = source.white,
             .gains = {params.red_gain * params.digital_gain, params.digital_gain,
                       params.blue_gain * params.digital_gain},
+            .veil = params.black,
             .sensitivity = options.sensitivity,
             // Sharpening noise makes it worse.
             .detail = std::clamp(1.0 - std::log2(std::max(options.gain, 1.0)) / 5.0, 0.0, 1.0),
@@ -520,8 +530,8 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
     // Whole ones only.
     static_assert(kChunkBlocks % kZoneBlocks == 0);
     struct Zone {
-        // Red, green, blue.
-        double colors[3] = {};
+        // Red, green, blue; and green again, of only one of the two samples.
+        double colors[4] = {};
         int clipped = 0;
     };
     const int zone_columns = source.width / step / kZoneBlocks;
@@ -562,6 +572,9 @@ void SoftIsp::GatherStats(const Source& source, const IspOptions& options) {
                     if (channel == 1) green += value;
                     if (zone != nullptr) {
                         zone->colors[channel] += values[i] - black;
+                        if (bayer.pattern[i] == BayerColor::kGreenRed) {
+                            zone->colors[3] += values[i] - black;
+                        }
                         zone->clipped += values[i] >= clipped;
                     }
                 }
@@ -661,6 +674,9 @@ void SoftIsp::MeasureZones(const Source& source, int columns, int rows,
     const double unit = std::exp2(source.bayer.bits - 10);
     // To the mean of a colour with one sample per block, 0-1.
     const double scale = 1.0 / (kZoneBlocks * kZoneBlocks * range);
+    // Red, green, blue, and what to find the darkest ones by.
+    std::vector<std::array<float, 4>> all;
+    all.reserve(static_cast<size_t>(columns) * rows);
     for (int row = 0; row < rows; ++row) {
         // As in the shaders: the table covers 4:3, of which modes show all of the
         // width.
@@ -685,6 +701,12 @@ void SoftIsp::MeasureZones(const Source& source, int columns, int rows,
                                              (i == 1 ? 2.0 : 1.0));
             }
             const double green = colors[1] * scale / 2.0;
+            // The darkest of many are those where the noise makes them so. Finding
+            // them by one half of green, and measuring the other, is fair.
+            const double first = colors[3] * scale;
+            const double lens = green != 0.0 ? mean[1] / green : 1.0;
+            all.push_back({mean[0], static_cast<float>((2.0 * green - first) * lens), mean[2],
+                           static_cast<float>(first * lens)});
             const double level = std::max(green, 0.0) * range / unit;
             const double noise = std::sqrt((rendering_.noise_shot * level + rendering_.noise_read) /
                                            (2.0 * kZoneBlocks * kZoneBlocks)) *
@@ -693,6 +715,14 @@ void SoftIsp::MeasureZones(const Source& source, int columns, int rows,
         }
     }
     stats_.zone_count = columns * rows;
+    const size_t darkest = std::max<size_t>(
+            static_cast<size_t>(static_cast<double>(columns) * rows * kDarkZones), 4);
+    if (all.size() < 4 * darkest) return;
+    std::nth_element(all.begin(), all.begin() + static_cast<ptrdiff_t>(darkest), all.end(),
+                     [](const auto& a, const auto& b) { return a[3] < b[3]; });
+    for (size_t i = 0; i < darkest; ++i) {
+        for (int k = 0; k < 3; ++k) stats_.dark[k] += all[i][k] / static_cast<double>(darkest);
+    }
 }
 
 template <typename T>

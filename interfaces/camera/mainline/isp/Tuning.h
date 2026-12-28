@@ -105,6 +105,7 @@ class Tuning {
         double ms;
     };
     std::vector<Readout> readouts_;
+    double saturation_ = 1.0;
     std::array<std::vector<Zone<Plane>>, 3> lens_;
     double lens_dark_ = 1.0;
     std::array<double, 7> tone_ = Rendering().tone;

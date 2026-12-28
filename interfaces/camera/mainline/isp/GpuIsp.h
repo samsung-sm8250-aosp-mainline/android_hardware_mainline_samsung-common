@@ -40,6 +40,8 @@ class GpuIsp {
         int white = 0;
         // Red, green and blue, including digital gain.
         std::array<double, 3> gains = {1.0, 1.0, 1.0};
+        // What to take from them afterwards.
+        std::array<double, 3> veil = {};
         // Of the sensor to light, in any unit; 0 when not known.
         double sensitivity = 0.0;
         // 0: plain interpolation, for noisy frames; 1: sharpest.

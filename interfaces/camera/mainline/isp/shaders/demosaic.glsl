@@ -12,20 +12,30 @@ mediump vec4 block_at(ivec2 block) {
     return kFromTemporal != 0 ? texelFetch(denoised, block, 0) : texelFetch(mosaic, block, 0);
 }
 
-// The square root of the final linear light.
-mediump vec3 finish(mediump vec3 c) {
+// The square root of the final linear light. Noise goes below 0 as well: cutting
+// it off any earlier would make red and blue, which have the most, brighter.
+// `around` is the brightness of the surroundings: that of the pixel itself would
+// keep the colour of what the noise makes brighter, and be a tint, too.
+mediump vec3 finish(mediump vec3 c, mediump float around) {
+    c = c * p.veil.w - p.veil.rgb;
     const mediump vec3 v = vec3(dot(c, p.ccm[0].rgb), dot(c, p.ccm[1].rgb), dot(c, p.ccm[2].rgb));
     // Once two of the colours are clipped, or nearly so, the matrix would tint
     // what should be white.
     const mediump float two = (c.r + c.g + c.b - min(c.r, min(c.g, c.b))) * 0.5;
-    return sqrt(clamp(mix(v, c, smoothstep(0.7, 1.0, two)), 0.0, 1.0));
+    const mediump vec3 result = mix(v, c, smoothstep(0.7, 1.0, two));
+    const mediump float grey = dot(result, vec3(0.2126, 0.7152, 0.0722));
+    const mediump float colour =
+            clamp((around * p.veil.w - p.veil.g) * p.fade, 0.0, 1.0);
+    return sqrt(clamp(mix(vec3(grey), result, colour), 0.0, 1.0));
 }
 
 mediump float t[48];  // the 8x6 samples around these pixels, each read once
+mediump float mean;   // of them
 
 // Repeats the blocks at the edges of the frame, which keeps the colour.
 void load(ivec2 block) {
     const ivec2 last = p.frame / 2 - 1;
+    mediump vec4 sum = vec4(0.0);
     for (int j = 0; j < 3; ++j) {
         for (int i = 0; i < 4; ++i) {
             const mediump vec4 v =
@@ -35,8 +45,10 @@ void load(ivec2 block) {
             t[b + 1] = v.y;
             t[b + 8] = v.z;
             t[b + 9] = v.w;
+            sum += v;
         }
     }
+    mean = dot(sum, vec4(1.0 / 48.0));
 }
 
 #define S(dx, dy) t[(y + 2 + (dy)) * 8 + x + 2 + (dx)]

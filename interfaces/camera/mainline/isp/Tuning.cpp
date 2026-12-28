@@ -118,6 +118,9 @@ std::unique_ptr<Tuning> Tuning::Parse(const std::string& text) {
         } else if (key == "readout" && values.size() == 3 && values[0] >= 1.0 && values[1] > 0.0 &&
                    values[2] > 0.0 && values[2] * values[1] <= 1000.0) {
             tuning->readouts_.push_back({static_cast<int>(values[0]), values[1], values[2]});
+        } else if (key == "saturation" && values.size() == 1 && values[0] >= 0.0 &&
+                   values[0] <= 2.0) {
+            tuning->saturation_ = values[0];
         } else if (key == "matrix" && values.size() == 11 && zone) {
             const auto parsed = matrix(2);
             if (parsed.empty()) return failed();
@@ -269,6 +272,19 @@ Rendering Tuning::Render(double red_gain, double blue_gain, double gain, double 
         if (!dark_matrix_.empty()) {
             for (size_t i = 0; i < result.ccm.size(); ++i) {
                 result.ccm[i] += (dark_matrix_[0][i] - result.ccm[i]) * dark;
+            }
+        }
+    }
+    // More colour is a matrix as well: away from the grey of the same brightness.
+    // In the dark it would be more colourful noise.
+    const double more = (saturation_ - 1.0) * (1.0 - dark);
+    if (more != 0.0) {
+        const auto matrix = result.ccm;
+        for (int column = 0; column < 3; ++column) {
+            const double grey = 0.2126 * matrix[column] + 0.7152 * matrix[3 + column] +
+                                0.0722 * matrix[6 + column];
+            for (int row = 0; row < 3; ++row) {
+                result.ccm[3 * row + column] += more * (matrix[3 * row + column] - grey);
             }
         }
     }

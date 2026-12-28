@@ -333,7 +333,9 @@ drive:
   minimum as 1x), then up to 4x digital gain. From 2x digital gain or 16x in
   total on, frames get longer through `V4L2_CID_VBLANK`, down to the lower end
   of the AE target fps range. Above 4x gain, the target gets lower by up to a
-  third. Without such controls, only digital gain is used.
+  third. Without such controls, only digital gain is used;
+* the black point: up to 2% of light that covers the whole image, which mostly
+  comes from the lens, is removed.
 
 AE gets to its target gradually, within about half a second, and ignores
 changes of less than 0.2 EV. Exposure compensation applies at once, also while
@@ -356,7 +358,8 @@ instead (`isp/shaders/`). This is what makes 60 fps possible: the image has to
 be ready within 16 ms. They also do more, for video and stills alike:
 
 1. `unpack`: black level, lens shading, white balance and gain, into an image
-   with one texel per Bayer block, as linear light.
+   with one texel per Bayer block, as linear light. Noise below the black level
+   is kept until the end, as cutting it off would tint the dark.
 2. `motion`: how every tile of 128x128 pixels moved since the previous frame,
    and `level`: how much the exposure of the sensor changed.
 3. `temporal`: averages every block with the same spot of the previous 4 to 16
@@ -365,7 +368,8 @@ be ready within 16 ms. They also do more, for video and stills alike:
 4. `spatial`: smooths the noise that is left, colour more than brightness,
    sharpens, and replaces defective pixels, and those for phase detection.
 5. `develop` and `scale`, or both in one as `direct`: demosaicing, colour
-   correction, tone curve and output as I420 of any size.
+   correction, tone curve and output as I420 of any size. Where colour would be
+   nothing but noise, it fades to grey.
 
 A still is made like the frames of the preview, so it has the average of those
 before it, unless it needs another capture mode.
@@ -407,6 +411,7 @@ neutral, and noise reduction assumes an average sensor.
 | `tone <7 numbers>` | Tone curve. With `x` as the square root of linear light, it is `(t0 x + t1 x^2 + t2 x^3 + t3 x^4) / (1 + t4 x + t5 x^2 + t6 x^3)`. |
 | `lens <red\|green\|blue> <from> <to> <221 numbers>` | Gains against lens shading, 17 in each of 13 rows from the top left to the bottom right of the 4:3 field of view, for a range of colour temperatures. Modes are expected to show its whole width, and the middle of its height. |
 | `white <temperature> <red/green> <blue/green>` | What the sensor makes of white in light of this colour temperature, from cold to warm, at least two of them. |
+| `saturation <factor>` | Colour on top of the matrix, 0 to 2, 1 for none. Goes away with a lot of gain. |
 | `readout <height> <fps> <ms>` | Time to read all rows of modes with this height, up to this frame rate, for sensors that take longer than frame length and blanking tell. |
 | `lens_dark <exponent>` | Power of these gains that remains with a lot of gain, 0 to 1. |
 

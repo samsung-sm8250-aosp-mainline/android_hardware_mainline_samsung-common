@@ -103,5 +103,5 @@ void main() {
     // Sharpen what stands out of the noise.
     const float edge = value - dot(plain, vec4(0.25));
     level += p.sharpen * edge * smoothstep(1.0, 4.0, abs(edge) / sigma);
-    imageStore(result, block, clamp(vec4(level) + colour, 0.0, 1.0));
+    imageStore(result, block, min(vec4(level) + colour, 1.0));
 }

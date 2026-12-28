@@ -42,9 +42,11 @@ struct IspStats {
     // Contrast of the details in IspOptions::focus, for AF; does not depend on
     // the brightness, nor much on noise.
     double sharpness = 0.0;
-    // Means of red, green and blue all over the image, with the lens corrected,
-    // without those that are clipped or mostly noise, and how many there would be
-    // with them.
+    // The following have the lens corrected. Red, green and blue of the darkest
+    // parts of the image, 0 when not known.
+    std::array<double, 3> dark = {};
+    // Means of red, green and blue all over the image, without those that are
+    // clipped or mostly noise, and how many there would be with them.
     std::vector<std::array<float, 3>> zones = {};
     int zone_count = 0;
     // Mean of green for rows all over the height; without lens correction.
@@ -56,6 +58,9 @@ struct IspParams {
     double red_gain = 1.0;
     double blue_gain = 1.0;
     double digital_gain = 1.0;
+    // What to take from red, green and blue after these gains, so that black is
+    // black: the lens scatters some light all over the image.
+    std::array<double, 3> black = {};
 
     bool operator==(const IspParams&) const = default;
 };
@@ -172,8 +177,8 @@ class SoftIsp {
     };
 
     void GatherStats(const Source& source, const IspOptions& options);
-    // Fills the statistics of zones. `zone` gives the sums of red, green and blue
-    // of one, or null.
+    // Fills the statistics of zones. `zone` gives the sums of one: red, green, blue
+    // and the greens next to red, or null.
     void MeasureZones(const Source& source, int columns, int rows,
                       const std::function<const double*(int)>& zone);
     double MeasureSharpness(const Source& source, const Rect& region);

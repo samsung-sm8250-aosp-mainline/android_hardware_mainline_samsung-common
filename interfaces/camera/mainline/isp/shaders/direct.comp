@@ -20,8 +20,8 @@ void main() {
         load((p.origin + to) / 2 + ivec2(side * 2, 0));
         for (int pair = 0; pair < 2; ++pair) {
             const int x = pair * 2;
-            add(side * 2 + pair, finish(max(pixel(x, 0), 0.0)), finish(max(pixel(x + 1, 0), 0.0)),
-                finish(max(pixel(x, 1), 0.0)), finish(max(pixel(x + 1, 1), 0.0)));
+            add(side * 2 + pair, finish(pixel(x, 0), mean), finish(pixel(x + 1, 0), mean),
+                finish(pixel(x, 1), mean), finish(pixel(x + 1, 1), mean));
         }
     }
     store(group);

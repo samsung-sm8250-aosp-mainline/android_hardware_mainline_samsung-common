@@ -82,6 +82,14 @@ constexpr double kHighlightFloor = 0.5;
 // matter if the longest exposure leaves them.
 constexpr double kInvisibleBands = 0.02;
 
+// Light that the lens scatters over the whole image, or what else brightens the
+// darkest parts: how much of it to remove, at most as a share of the mean, and
+// how fast.
+constexpr double kBlackShare = 0.85;
+constexpr double kMaxBlack = 0.022;
+constexpr double kMaxBlackOfMean = 0.10;
+constexpr double kBlackSeconds = 0.4;
+
 // Share of the way to take in `seconds`.
 double Approach(double seconds, double constant) {
     return 1.0 - std::exp(-seconds / constant);
@@ -333,6 +341,7 @@ void Isp3A::Update(const IspStats& stats) {
         UpdateWhiteBalance(stats, awb_seconds_);
         awb_seconds_ = 0.0;
     }
+    UpdateBlackPoint(stats, seconds);
     if (!ae_lock_) UpdateExposure(stats, seconds);
 }
 
@@ -485,6 +494,21 @@ void Isp3A::UpdateWhiteBalance(const IspStats& stats, double seconds) {
         params_.blue_gain *= std::exp(blue_off * speed * sure);
     }
     awb_started_ = started_ || ae_lock_ || line_ns_ <= 0.0;
+}
+
+void Isp3A::UpdateBlackPoint(const IspStats& stats, double seconds) {
+    const double gains[3] = {params_.red_gain, 1.0, params_.blue_gain};
+    const double means[3] = {stats.red, stats.green, stats.blue};
+    const double speed = black_started_ ? Approach(seconds, kBlackSeconds) : 1.0;
+    double mean = 0.0;
+    for (int i = 0; i < 3; ++i) mean += means[i] * gains[i] * params_.digital_gain / 3.0;
+    const double limit = std::min(kMaxBlack, kMaxBlackOfMean * mean);
+    for (int i = 0; i < 3; ++i) {
+        const double dark = stats.dark[i] * gains[i] * params_.digital_gain;
+        const double black = std::clamp(kBlackShare * dark, -limit, limit);
+        params_.black[i] += (black - params_.black[i]) * speed;
+    }
+    black_started_ = started_;
 }
 
 double Isp3A::exposure_fraction() const {

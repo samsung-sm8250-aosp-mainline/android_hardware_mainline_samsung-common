@@ -36,6 +36,9 @@ layout(std140, set = 2, binding = 0) uniform Params {
     float saturation;
     float sharpen;
     float smoothing;  // spatial denoising, 0-1
+    vec4 veil;        // light to take from red, green and blue, and how much to
+                      // brighten before
+    float fade;       // 1 / the brightness from which on colour is not just noise
     vec4 ccm[3];      // rows
     vec4 tone[2];     // see curve() in scale.comp
     vec4 lens[kLensWidth * kLensHeight];  // by position in the block

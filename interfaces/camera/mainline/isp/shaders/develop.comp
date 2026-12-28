@@ -17,8 +17,8 @@ void main() {
         if (to.x >= p.size.x || to.y >= p.size.y) return;
         const mediump vec4 v = block_at(p.origin / 2 + to);
         const int red = p.red.x + 2 * p.red.y;
-        const mediump float green = (v[red ^ 1] + v[red ^ 2]) * 0.5;
-        imageStore(developed, to, vec4(finish(vec3(v[red], green, v[red ^ 3])), 1.0));
+        const mediump vec3 c = vec3(v[red], (v[red ^ 1] + v[red ^ 2]) * 0.5, v[red ^ 3]);
+        imageStore(developed, to, vec4(finish(c, dot(v, vec4(0.25))), 1.0));
         return;
     }
     const ivec2 to = ivec2(gl_GlobalInvocationID.xy) * ivec2(4, 2);
@@ -26,7 +26,7 @@ void main() {
     load((p.origin + to) / 2);
     for (int y = 0; y < 2; ++y) {
         for (int x = 0; x < 4; ++x) {
-            imageStore(developed, to + ivec2(x, y), vec4(finish(max(pixel(x, y), 0.0)), 1.0));
+            imageStore(developed, to + ivec2(x, y), vec4(finish(pixel(x, y), mean), 1.0));
         }
     }
 }

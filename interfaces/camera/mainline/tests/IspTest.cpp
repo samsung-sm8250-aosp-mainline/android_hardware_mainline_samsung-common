@@ -398,6 +398,11 @@ TEST_F(SoftIspTest, ZoneStatistics) {
         EXPECT_NEAR(zone[0] / zone[1], red, 0.05);
         EXPECT_NEAR(zone[2] / zone[1], blue, 0.05);
     }
+    // Neither what is below the black level nor the noise makes it brighter, or
+    // darker.
+    EXPECT_NEAR(stats.dark[0], 4.0 * red / 959.0, 0.0025);
+    EXPECT_NEAR(stats.dark[1], 4.0 / 959.0, 0.0025);
+    EXPECT_NEAR(stats.dark[2], 4.0 * blue / 959.0, 0.0025);
     ASSERT_GE(stats.rows.size(), 16u);
     EXPECT_GT(stats.rows.front(), 2.0f * stats.rows.back());
 }
@@ -902,6 +907,29 @@ TEST(Isp3AWithoutSensorTest, DigitalGainOnly) {
     };
     EXPECT_NEAR(gain_for(Isp3A::kTargetLuminance / 2), 2.0, 0.1);
     EXPECT_NEAR(gain_for(Isp3A::kTargetLuminance * 2), 0.5, 0.05);
+}
+
+TEST(Isp3AWithoutSensorTest, BlackPoint) {
+    Isp3A isp_3a(nullptr);
+    isp_3a.Start();
+    IspStats stats = Stats(Isp3A::kTargetLuminance);
+    stats.dark = {0.012, 0.01, 0.008};
+    for (int i = 1; i <= 90; ++i) {
+        isp_3a.BeginFrame(i * 33'333'333ll, i * 33'333'333ll);
+        isp_3a.Update(stats);
+    }
+    const auto& black = isp_3a.params().black;
+    EXPECT_GT(black[0], black[1]);
+    EXPECT_GT(black[1], black[2]);
+    EXPECT_GT(black[2], 0.005);
+    EXPECT_LT(black[0], 0.012);
+    // Nothing is black here, so the darkest parts are not either.
+    stats.dark = {0.1, 0.1, 0.1};
+    for (int i = 91; i <= 180; ++i) {
+        isp_3a.BeginFrame(i * 33'333'333ll, i * 33'333'333ll);
+        isp_3a.Update(stats);
+    }
+    EXPECT_LT(isp_3a.params().black[1], 0.03);
 }
 
 }  // namespace
