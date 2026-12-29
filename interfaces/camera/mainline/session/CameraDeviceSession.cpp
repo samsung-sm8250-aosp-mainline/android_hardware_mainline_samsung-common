@@ -551,7 +551,9 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
     }
     const int64_t timestamp = captured.ok() ? *captured : 0;
     if (captured.ok()) {
-        if (flash_control_.WantsBrightness(parsed)) flash_control_.SetBrightness(MeanLuma(frame));
+        if (flash_control_.WantsBrightness(parsed)) {
+            flash_control_.SetBrightness(MeanLuma(frame), capture_.short_of_light());
+        }
 
         NotifyMsg shutter;
         shutter.set<NotifyMsg::Tag::shutter>(ShutterMsg{.frameNumber = request.frame_number,

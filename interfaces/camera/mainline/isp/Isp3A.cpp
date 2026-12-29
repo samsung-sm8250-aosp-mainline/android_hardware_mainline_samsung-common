@@ -220,6 +220,11 @@ double Isp3A::MaxGain() const {
     return gain_range_ ? static_cast<double>(gain_range_->maximum) / gain_range_->minimum : 1.0;
 }
 
+double Isp3A::effort() const {
+    const double lines = exposure_range_ ? std::max(base_max_exposure_, 1) : 1.0;
+    return total_ / (lines * MaxGain());
+}
+
 double Isp3A::MaxTotal() const {
     double lines = 1.0;
     if (exposure_range_) {

@@ -160,5 +160,15 @@ TEST(FlashControlTest, AutoFlash) {
     EXPECT_FALSE(control.WantsBrightness(Settings(mode)));
 }
 
+TEST(FlashControlTest, NoAutoFlashAgainstTheLight) {
+    FlashControl control(true);
+    const uint8_t mode = ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH;
+    // A dark room with a bright window: the camera could make it brighter.
+    control.SetBrightness(40, /*short_of_light=*/false);
+    const auto plan = control.Begin(Still(mode), 0);
+    EXPECT_FALSE(plan.lit);
+    EXPECT_EQ(plan.ae_state, ANDROID_CONTROL_AE_STATE_CONVERGED);
+}
+
 }  // namespace
 }  // namespace aidl::android::hardware::camera::mainline

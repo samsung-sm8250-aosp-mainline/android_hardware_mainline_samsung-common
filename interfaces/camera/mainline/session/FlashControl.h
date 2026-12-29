@@ -60,8 +60,11 @@ class FlashControl {
     // Whether the brightness of the captured frame is needed (auto flash
     // with the flash off).
     bool WantsBrightness(const RequestSettings& settings) const;
-    // Mean luma of a frame captured without flash.
-    void SetBrightness(int mean_luma) { dark_ = mean_luma < kDarkLuma; }
+    // Mean luma of a frame captured without flash, and whether the camera is short of light: a
+    // frame can also be dark because there is a bright window in it.
+    void SetBrightness(int mean_luma, bool short_of_light = true) {
+        dark_ = mean_luma < kDarkLuma && short_of_light;
+    }
 
   private:
     enum class Precapture { kIdle, kRunning, kDone };

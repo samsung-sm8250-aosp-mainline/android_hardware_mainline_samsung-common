@@ -710,6 +710,18 @@ TEST(Isp3ASensorTest, LongerFramesOnlyWhenAllowed) {
     EXPECT_EQ(sensor.told.gain, 16);
 }
 
+TEST(Isp3ASensorTest, Effort) {
+    const auto effort_for = [](double needed) {
+        RealSensor sensor(33'333'333);
+        Isp3A isp_3a(&sensor);
+        isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+        Watch(&sensor, &isp_3a, needed, 60);
+        return isp_3a.effort();
+    };
+    EXPECT_LT(effort_for(700.0), 0.25);
+    EXPECT_GT(effort_for(1e7), 0.9);
+}
+
 TEST(Isp3ASensorTest, ReachesTheTargetWithoutPassingIt) {
     for (const int fps : {30, 60, 120}) {
         const int64_t frame_ns = 1'000'000'000 / fps;

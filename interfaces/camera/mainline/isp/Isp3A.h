@@ -88,6 +88,9 @@ class Isp3A {
     bool can_bracket() const { return exposure_range_.has_value() && line_ns_ > 0.0; }
     // How much brighter AE would have made the image without highlights to protect.
     double held_back() const { return held_back_; }
+    // How much of what the sensor can do without longer frames AE makes use of. Little of it
+    // when there is enough light, also when the image is dark for the sake of highlights.
+    double effort() const;
 
     // The light changes a lot now, e.g. from a flash: follow at once.
     void Hurry() { started_ = false; }

@@ -95,6 +95,9 @@ class CaptureStream {
     Rect ToImage(const Rect& region) const;
     // Whether auto exposure is done adapting, as far as known.
     bool ae_converged() const { return !raw_ || isp_3a_.converged(); }
+    // Whether an image that is dark needs more light, as far as known. Otherwise it is dark to
+    // keep something bright in it, like a window.
+    bool short_of_light() const { return !raw_ || isp_3a_.effort() > kShortOfLight; }
 
     void Stop();
 
@@ -105,6 +108,9 @@ class CaptureStream {
     uint8_t lens_state() const { return focus_control_.lens_state(); }
 
   private:
+    // Of what the sensor can do, see Isp3A::effort().
+    static constexpr double kShortOfLight = 0.5;
+
     std::unique_ptr<VideoDevice> device_;
     std::unique_ptr<PipelineController> pipeline_;
     ControlDevice* const sensor_;

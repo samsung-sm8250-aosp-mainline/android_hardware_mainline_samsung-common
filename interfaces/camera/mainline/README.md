@@ -488,7 +488,8 @@ disables the LED's sysfs interface.
   * `FLASH_MODE_TORCH` lights them while requested, `FLASH_MODE_SINGLE` for
     the request's frame.
   * With `AE_MODE_ON_ALWAYS_FLASH` / `ON_AUTO_FLASH`, still captures fire the
-    flash (always, or when the preview is dark: mean luma below 60 of 255);
+    flash (always, or when the preview is dark: mean luma below 60 of 255, and
+    the sensor is short of light, not just facing a bright window);
     `AE_STATE` is `FLASH_REQUIRED` while it is dark. A precapture trigger
     lights the LEDs ahead (pre-flash, `AE_STATE_PRECAPTURE` for 500 ms), so
     that the camera's auto exposure adapts; they stay lit up to 3 s waiting
