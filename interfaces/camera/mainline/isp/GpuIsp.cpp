@@ -48,6 +48,11 @@ constexpr VkFormat kCountFormat = VK_FORMAT_R8_UNORM;
 // Must match shaders/common.glsl.
 constexpr int32_t kSmall = 4;
 constexpr int32_t kTile = 16;
+// So many tiles look for motion far around, whatever the size of the image.
+constexpr Size kFarTiles = {8, 5};
+// They do from this Rendering::max_frames on, when there is time for it. With less noise it
+// gains little.
+constexpr int kNoisyFrames = 12;
 // Blocks to denoise around the region, for motion and what lies next to it.
 constexpr int32_t kMargin = 16;
 // The same for frames of other exposures, which are further apart.
@@ -57,9 +62,13 @@ constexpr int32_t kHdrMargin = 64;
 enum Pass {
     kPrepare,
     kUnpack,
+    kFar,
+    kFarLevel,
     kMotion,
+    kMotionNoisy,
     kLevel,
     kTemporal,
+    kTemporalNoisy,
     kSpatial,
     kSpatialLight,
     // From what the spatial pass or, without one, the temporal pass left, or that for HDR.
@@ -151,7 +160,7 @@ struct Params {
     float other_limit;
     float other_ratio;
     int32_t single;
-    int32_t unused;
+    int32_t noisy;
     float other_shot[4];
     float other_read[4];
     float ccm[3][4];
@@ -334,6 +343,7 @@ class VulkanIsp : public GpuIsp {
         }
         const int effort = job.budget_ms > 0.0 ? effort_ : kMaxEffort;
         params_->fade = FadeColor(job, effort);
+        params_->noisy = effort == kMaxEffort && job.rendering->max_frames >= kNoisyFrames;
         RecordDenoising(effort);
         RecordOutput(job, layout, effort == 1 ? kDevelopTemporal : kDevelop,
                      effort == 1 ? kDirectTemporal : kDirect);
@@ -612,7 +622,9 @@ class VulkanIsp : public GpuIsp {
         };
         const Size small = divide(blocks, kSmall);
         Size tiles = divide(blocks, kSmall * kTile);
-        ++tiles.height;  // see level.comp
+        // For what level.comp puts there.
+        tiles.width = std::max(tiles.width, 2);
+        ++tiles.height;
         bool changed = false;
         // Exactly this size: the last row of `motion_` has a meaning, and the
         // frame only changes with the mode.
@@ -763,11 +775,7 @@ class VulkanIsp : public GpuIsp {
     // Merges what was unpacked to `mosaic_`.
     void AddExposure(Pass pass) {
         StartWriting(motion_);
-        DispatchMotion(kMotionExposure);
-        // It also changes some of what it reads.
-        Barrier(motion_, VK_ACCESS_SHADER_WRITE_BIT,
-                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
-        Dispatch(kLevelExposure, 1, 1);
+        FindMotion(kMotionExposure, kLevelExposure);
         StopWriting(motion_);
         ContinueWriting(merged_);
         ContinueWriting(worth_);
@@ -920,15 +928,21 @@ class VulkanIsp : public GpuIsp {
         if (effort == 0) return;
         StartWriting(motion_);
         if (has_history_) {
-            DispatchMotion(kMotion);
-            StopWriting(motion_);
-            Dispatch(kLevel, 1, 1);
+            if (params_->noisy != 0) {
+                Dispatch(kFar, std::min(kFarTiles.width, motion_.size.width),
+                         std::min(kFarTiles.height, motion_.size.height - 1));
+                BarrierToMotion();
+                Dispatch(kFarLevel, 1, 1);
+                BarrierToMotion();
+            }
+            FindMotion(params_->noisy != 0 ? kMotionNoisy : kMotion, kLevel);
         }
         StopWriting(motion_);
         StartWriting(denoised_[turn_]);
         StartWriting(count_[turn_]);
         StartWriting(small_[turn_]);
-        Dispatch(kTemporal, Groups(width, 8), Groups(height, 8));
+        Dispatch(params_->noisy != 0 ? kTemporalNoisy : kTemporal, Groups(width, 8),
+                 Groups(height, 8));
         StopWriting(denoised_[turn_]);
         StopWriting(count_[turn_]);
         StopWriting(small_[turn_]);
@@ -1197,9 +1211,13 @@ class VulkanIsp : public GpuIsp {
         static constexpr Shader shaders[kPassCount] = {
                 {kPrepareShader, sizeof(kPrepareShader), 0},
                 {kUnpackShader, sizeof(kUnpackShader), 0},
+                {kMotionShader, sizeof(kMotionShader), 2},
+                {kLevelShader, sizeof(kLevelShader), 2},
                 {kMotionShader, sizeof(kMotionShader), 0},
+                {kMotionShader, sizeof(kMotionShader), 3},
                 {kLevelShader, sizeof(kLevelShader), 0},
                 {kTemporalShader, sizeof(kTemporalShader), 0},
+                {kTemporalShader, sizeof(kTemporalShader), 1},
                 {kSpatialShader, sizeof(kSpatialShader), 0},
                 {kSpatialShader, sizeof(kSpatialShader), 1},
                 {kDevelopShader, sizeof(kDevelopShader), 0},
@@ -1493,11 +1511,20 @@ class VulkanIsp : public GpuIsp {
         Dispatch(pass, Groups(work[2] - work[0], 8), Groups(work[3] - work[1], 8));
     }
 
-    void DispatchMotion(Pass pass) {
+    // Fills `motion_`, then changes some of it with the pass `level`.
+    void FindMotion(Pass pass, Pass level) {
         const auto& work = params_->work;
         // One more, as the region need not start with a tile.
         Dispatch(pass, Groups(work[2] - work[0], kSmall * kTile) + 1,
                  Groups(work[3] - work[1], kSmall * kTile) + 1);
+        BarrierToMotion();
+        Dispatch(level, 1, 1);
+    }
+
+    // To a pass that changes some of what it reads of it.
+    void BarrierToMotion() {
+        Barrier(motion_, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
     }
 
     void BarrierToHost() {

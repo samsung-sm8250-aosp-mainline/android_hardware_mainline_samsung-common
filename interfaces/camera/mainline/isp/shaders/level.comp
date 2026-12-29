@@ -4,47 +4,127 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // How much brighter the frame is than the previous one, as the sensor's gain
-// and exposure change: what most tiles agree on. Goes into an extra row.
-layout(local_size_x = 1) in;
+// and exposure change: what most tiles agree on. Goes into an extra row. Then,
+// tiles that move in another way than those around them do like these: in the dark,
+// noise makes some of them up.
+layout(local_size_x = 64) in;
 #include "common.glsl"
 // kExposure: for HDR. Tiles without details, which includes all that is too bright
-// for the reference, then move like the others do.
+// for the reference, then move like the others do. kFar: what the tiles that look far
+// around agree on goes next to it.
 layout(constant_id = 0) const int kMode = 0;
-const int kExposure = 1;
+const int kExposure = 1, kFar = 2;
+const ivec2 kFarTiles = ivec2(8, 5);  // at most; must match GpuIsp.cpp
 layout(set = 2, binding = 13, rgba16f) uniform writeonly image2D motion_out;
 layout(set = 2, binding = 14) uniform sampler2D motion;
 
-void main() {
-    const ivec2 first = p.work.xy / (kSmall * kTile);
-    const ivec2 end = (p.work.zw + kSmall * kTile - 1) / (kSmall * kTile);
-    float level = 0.0;
-    for (int pass = 0; pass < 3; ++pass) {
-        const float range = pass == 0 ? 2.0 : pass == 1 ? 0.4 : 0.15;
-        vec2 sum = vec2(0.0);
-        for (int y = first.y; y < end.y; ++y) {
-            // Every other tile is enough.
-            for (int x = first.x + (y & 1); x < end.x; x += 2) {
-                const float value = texelFetch(motion, ivec2(x, y), 0).z;
-                if (abs(value - level) < range) sum += vec2(value, 1.0);
-            }
-        }
-        if (sum.y > 0.0) level = sum.x / sum.y;
+// Read by all at the same time: one after the other, that alone takes a while.
+const int kMaxTiles = 64 * 40;
+shared uint shifts[kMaxTiles];
+shared float levels[kMaxTiles];  // kFar: how many are like this one
+shared vec2 like[kFarTiles.x * kFarTiles.y];
+
+// Next to a tile: the shift that is the closest to all others.
+vec2 median(int tile, int width, int tiles) {
+    vec2 around[9];
+    int count = 0;
+    for (int i = 0; i < 9; ++i) {
+        const int x = tile % width + i % 3 - 1, at = tile + i % 3 - 1 + (i / 3 - 1) * width;
+        if (x < 0 || x >= width || at < 0 || at >= tiles) continue;
+        around[count++] = unpackHalf2x16(shifts[at]);
     }
-    if (kMode == kExposure) {
-        vec2 shift = vec2(0.0);
-        for (int pass = 0; pass < 4; ++pass) {
-            const float range = pass == 0 ? 100.0 : pass == 1 ? 12.0 : pass == 2 ? 6.0 : 3.0;
-            vec3 sum = vec3(0.0);
-            for (int y = first.y; y < end.y; ++y) {
-                for (int x = first.x; x < end.x; ++x) {
-                    const vec4 tile = texelFetch(motion, ivec2(x, y), 0);
-                    if (tile.w > 0.5 && all(lessThan(abs(tile.xy - shift), vec2(range)))) {
-                        sum += vec3(tile.xy, 1.0);
-                    }
+    vec3 best = vec3(0.0, 0.0, 1e9);
+    for (int i = 0; i < count; ++i) {
+        float sum = 0.0;
+        for (int k = 0; k < count; ++k) sum += distance(around[i], around[k]);
+        if (sum < best.z) best = vec3(around[i], sum);
+    }
+    return best.xy;
+}
+
+// One tile's vector with the most others like it: a mean of all would be of none, when
+// there is something in front that moves in another way.
+void find_far(int self) {
+    const ivec2 grid = min(kFarTiles, textureSize(motion, 0) - ivec2(0, 1));
+    const int tiles = grid.x * grid.y;
+    vec4 one = vec4(0.0);
+    if (self < tiles) {
+        one = texelFetch(motion, ivec2(self % grid.x, self / grid.x), 0);
+        shifts[self] = packHalf2x16(one.w > 0.5 ? one.xy : vec2(1e4));
+    }
+    memoryBarrierShared();
+    barrier();
+    if (self < tiles) {
+        vec3 sum = vec3(0.0);
+        for (int i = 0; i < tiles && one.w > 0.5; ++i) {
+            const vec2 other = unpackHalf2x16(shifts[i]);
+            if (all(lessThan(abs(other - one.xy), vec2(4.5)))) sum += vec3(other, 1.0);
+        }
+        levels[self] = sum.z;
+        like[self] = sum.xy;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (self != 0) return;
+    int best = 0;
+    for (int i = 0; i < tiles; ++i) {
+        if (levels[i] > levels[best]) best = i;
+    }
+    const vec2 shift = levels[best] >= 3.0 ? round(like[best] / levels[best]) : vec2(0.0);
+    imageStore(motion_out, ivec2(1, textureSize(motion, 0).y - 1), vec4(shift, 0.0, 0.0));
+}
+
+// The shift that most of the sure ones have, all of them within so many blocks.
+vec2 most(ivec2 first, ivec2 end, vec4 ranges) {
+    vec2 shift = vec2(0.0);
+    for (int pass = 0; pass < 4; ++pass) {
+        vec3 sum = vec3(0.0);
+        for (int y = first.y; y < end.y; ++y) {
+            for (int x = first.x; x < end.x; ++x) {
+                const vec4 tile = texelFetch(motion, ivec2(x, y), 0);
+                if (tile.w > 0.5 && all(lessThan(abs(tile.xy - shift), vec2(ranges[pass])))) {
+                    sum += vec3(tile.xy, 1.0);
                 }
             }
-            if (sum.z > 0.0) shift = sum.xy / sum.z;
         }
+        if (sum.z > 0.0) shift = sum.xy / sum.z;
+    }
+    return shift;
+}
+
+void main() {
+    const int self = int(gl_LocalInvocationIndex);
+    if (kMode == kFar) {
+        find_far(self);
+        return;
+    }
+    const ivec2 first = p.work.xy / (kSmall * kTile);
+    const ivec2 end = (p.work.zw + kSmall * kTile - 1) / (kSmall * kTile);
+    const int width = end.x - first.x, tiles = min(width * (end.y - first.y), kMaxTiles);
+    for (int i = self; i < tiles; i += 64) {
+        const vec4 tile = texelFetch(motion, first + ivec2(i % width, i / width), 0);
+        shifts[i] = packHalf2x16(tile.xy);
+        levels[i] = tile.z;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (self == 0) {
+        float level = 0.0;
+        for (int pass = 0; pass < 3; ++pass) {
+            const float range = pass == 0 ? 2.0 : pass == 1 ? 0.4 : 0.15;
+            vec2 sum = vec2(0.0);
+            for (int i = 0; i < tiles; ++i) {
+                if (abs(levels[i] - level) < range) sum += vec2(levels[i], 1.0);
+            }
+            if (sum.y > 0.0) level = sum.x / sum.y;
+        }
+        // Small differences are more likely moving things than the exposure.
+        imageStore(motion_out, ivec2(0, textureSize(motion, 0).y - 1),
+                   vec4(abs(level) < 0.02 ? 1.0 : exp2(level)));
+    }
+    if (kMode == kExposure) {
+        if (self != 0) return;
+        const vec2 shift = most(first, end, vec4(100.0, 12.0, 6.0, 3.0));
         for (int y = first.y; y < end.y; ++y) {
             for (int x = first.x; x < end.x; ++x) {
                 if (texelFetch(motion, ivec2(x, y), 0).w < 0.5) {
@@ -52,8 +132,13 @@ void main() {
                 }
             }
         }
+        return;
     }
-    // Small differences are more likely moving things than the exposure.
-    imageStore(motion_out, ivec2(0, textureSize(motion, 0).y - 1),
-               vec4(abs(level) < 0.02 ? 1.0 : exp2(level)));
+    for (int i = self; i < tiles; i += 64) {
+        // Its own is the more exact one when they agree.
+        const vec2 shift = median(i, width, tiles);
+        if (distance(shift, unpackHalf2x16(shifts[i])) > 1.5) {
+            imageStore(motion_out, first + ivec2(i % width, i / width), vec4(shift, 0.0, 0.0));
+        }
+    }
 }

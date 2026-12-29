@@ -6,30 +6,42 @@
 // How the camera or the scene moved since the previous frame: one vector, in
 // blocks, for every tile. First in the small images, then between blocks.
 //
+// A phone in the hand turns by a lot more than that search reaches from one frame to
+// the next. So kFar looks further around, for a few tiles only, and what these agree on
+// is where the others may start.
+//
 // Each group is a tile, and compares a patch of 8x8 samples around its middle.
 // Each invocation reads one of these samples for all shifts, or adds up the
 // differences of one shift.
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "common.glsl"
+// kFar: see above; level.comp puts what comes out into the last row. kNoisy: for the
+// others then.
 // kExposure: from the reference of an HDR image to a frame of another exposure.
 // The reference is where the history is, as that is what it will be for the next
 // frame, and the other one where new frames are.
 layout(constant_id = 0) const int kMode = 0;
-const int kExposure = 1;
+const int kExposure = 1, kFar = 2, kNoisy = 3;
 layout(set = 2, binding = 2) uniform sampler2D mosaic;
 layout(set = 2, binding = 5) uniform sampler2D history;
 layout(set = 2, binding = 9) uniform sampler2D small_new;
 layout(set = 2, binding = 12) uniform sampler2D small_history;
 layout(set = 2, binding = 13, rgba16f) uniform writeonly image2D motion;
+layout(set = 2, binding = 14) uniform sampler2D found_far;
 
 const int kSide = 8, kCount = kSide * kSide;
 const int kReach = 3;                     // of the first search, in steps of 2
 const int kAround = kSide + 2 * kReach;   // samples of the previous frame, each way
 const int kShifts = 2 * kReach + 1;
+const int kFarStep = 4, kFarReach = 9;  // of kFar
+const int kFarAround = kSide + 2 * kFarReach;
+const int kFarShifts = 2 * kFarReach + 1;
+const float kOutside = -1e3;
 
 shared float now[kCount];
-shared float before[kAround * kAround];
-shared vec2 costs[kShifts * kShifts];  // and the brightness of the old patch
+shared float before[kMode == kFar ? kFarAround * kFarAround : kAround * kAround];
+// And the brightness of the old patch.
+shared vec2 costs[kMode == kFar ? kFarShifts * kFarShifts : kShifts * kShifts];
 shared float differences[10][kCount];
 shared ivec2 found;
 shared vec2 found_cost;
@@ -51,6 +63,27 @@ float new_small(ivec2 at) {
         sum += comparable(textureLod(history, (corner + vec2(i & 1, i >> 1) * 2.0) * texel, 0.0));
     }
     return sum * 0.25;
+}
+
+// Means of 2x2 pixels of the small images.
+float new_far(ivec2 at) {
+    at = clamp(at, p.work.xy / kSmall + 1, p.work.zw / kSmall - 1);
+    return textureLod(small_new, vec2(at) / vec2(textureSize(small_new, 0)), 0.0).x;
+}
+
+float old_far(ivec2 at) {
+    if (any(lessThan(at, p.old_work.xy / kSmall + 1)) ||
+        any(greaterThan(at, p.old_work.zw / kSmall - 1))) {
+        return kOutside;
+    }
+    return bright(textureLod(small_history, vec2(at) / vec2(textureSize(small_history, 0)), 0.0) *
+                  p.regain);
+}
+
+// The variance that noise alone gives the mean of so many blocks, with one of the
+// previous frame, which has less, taken from it.
+float noise_of(float mean, float blocks) {
+    return 1.3 * dot(p.shot * max(mean, 0.0) + p.read, vec4(0.25)) / (4.0 * blocks);
 }
 
 float new_block(vec2 at) {
@@ -83,20 +116,91 @@ float total(int shift) {
     return sum;
 }
 
+// Where a tile was, in steps of kFarStep pixels of the small images, and whether there is
+// anything to tell it by.
+void look_far(int self) {
+    const ivec2 cell = ivec2(gl_WorkGroupID.xy);
+    const ivec2 margin = ivec2(kFarStep * kSide / 2);
+    const ivec2 first = p.work.xy / kSmall + margin, last = p.work.zw / kSmall - margin;
+    const ivec2 middle = first + (max(last - first, 0) * (2 * cell + 1)) /
+                                         (2 * ivec2(gl_NumWorkGroups.xy));
+    now[self] = new_far(middle + (ivec2(self % kSide, self / kSide) - kSide / 2) * kFarStep);
+    for (int i = self; i < kFarAround * kFarAround; i += kCount) {
+        const ivec2 at = ivec2(i % kFarAround, i / kFarAround) - kSide / 2 - kFarReach;
+        before[i] = old_far(middle + at * kFarStep);
+    }
+    memoryBarrierShared();
+    barrier();
+    for (int shift = self; shift < kFarShifts * kFarShifts; shift += kCount) {
+        const ivec2 by = ivec2(shift % kFarShifts, shift / kFarShifts);
+        vec2 sum = vec2(0.0);
+        for (int i = 0; i < kCount; ++i) {
+            const ivec2 at = ivec2(i % kSide, i / kSide) + by;
+            const float old = before[at.y * kFarAround + at.x];
+            const float d = now[i] - old;
+            if (old != kOutside) sum += vec2(d * d, 1.0);
+        }
+        // Of what is still in the image, when that is enough of it.
+        costs[shift] = vec2(sum.x / max(sum.y, 1.0), sum.y >= 0.6 * float(kCount) ? 1.0 : 0.0);
+    }
+    memoryBarrierShared();
+    barrier();
+    if (self != 0) return;
+    const int none = kFarShifts * kFarShifts / 2;
+    int best = none;
+    vec2 all = vec2(0.0);
+    float mean = 0.0;
+    for (int i = 0; i < kFarShifts * kFarShifts; ++i) {
+        if (costs[i].y == 0.0) continue;
+        all += costs[i];
+        if (costs[i].x < costs[best].x) best = i;
+    }
+    for (int i = 0; i < kCount; ++i) mean += now[i] / float(kCount);
+    const bool sure = all.x / max(all.y, 1.0) - costs[best].x >
+                      noise_of(mean, float(4 * kSmall * kSmall));
+    const ivec2 shift = ivec2(best % kFarShifts, best / kFarShifts) - kFarReach;
+    imageStore(motion, cell, vec4(vec2(shift * kFarStep), 0.0, sure ? 1.0 : 0.0));
+}
+
 void main() {
     const int self = int(gl_LocalInvocationIndex);
+    if (kMode == kFar) {
+        look_far(self);
+        return;
+    }
     const ivec2 tile = p.work.xy / (kSmall * kTile) + ivec2(gl_WorkGroupID.xy);
     if (any(greaterThanEqual(tile * kSmall * kTile, p.work.zw))) return;
     const ivec2 small_last = p.work.zw / kSmall - 1, small_first = p.work.xy / kSmall;
     const ivec2 center = clamp(tile * kTile + kTile / 2, small_first, small_last);
     const ivec2 offset = ivec2(self % kSide, self / kSide) - kSide / 2;
 
+    // Without moving, or with the camera.
+    ivec2 start = ivec2(0);
+    if (kMode == kNoisy) {
+        const ivec2 found_at = ivec2(1, textureSize(found_far, 0).y - 1);
+        const ivec2 far = ivec2(texelFetch(found_far, found_at, 0).xy);
+        if (far != ivec2(0)) {
+            const ivec2 at = center + offset * 4;
+            const float mine = new_far(at), still = old_far(at), moved = old_far(at + far);
+            const bool both = still != kOutside && moved != kOutside;
+            differences[0][self] = both ? (mine - still) * (mine - still) : 0.0;
+            differences[1][self] = both ? (mine - moved) * (mine - moved) : 0.0;
+            memoryBarrierShared();
+            barrier();
+            if (self < 2) costs[self].x = total(self);
+            memoryBarrierShared();
+            barrier();
+            if (costs[1].x < costs[0].x) start = far;
+            barrier();
+        }
+    }
+
     // Every second pixel, shifted by multiples of 2: the same samples again.
     const float mine = new_small(center + offset * 2);
     now[self] = mine;
     for (int i = self; i < kAround * kAround; i += kCount) {
         const ivec2 at = ivec2(i % kAround, i / kAround) - kSide / 2 - kReach;
-        before[i] = old_small(center + at * 2);
+        before[i] = old_small(center + start + at * 2);
     }
     memoryBarrierShared();
     barrier();
@@ -120,8 +224,15 @@ void main() {
             if (costs[i].x < costs[best].x) best = i;
         }
         // Without a clear reason to move, noise decides.
-        if (costs[best].x > 0.8 * costs[none].x) best = none;
-        found = (ivec2(best % kShifts, best / kShifts) - kReach) * 2;
+        bool clear = costs[best].x <= 0.8 * costs[none].x;
+        if (kMode == kNoisy) {
+            float mean = 0.0;
+            for (int i = 0; i < kCount; ++i) mean += now[i] / float(kCount);
+            const float noise = float(kCount) * noise_of(mean, float(kSmall * kSmall));
+            clear = clear && costs[none].x - costs[best].x >= 0.6 * noise;
+        }
+        if (!clear) best = none;
+        found = start + (ivec2(best % kShifts, best / kShifts) - kReach) * 2;
         found_cost = costs[best];
     }
     memoryBarrierShared();
@@ -178,7 +289,10 @@ void main() {
         if (costs[i].x < costs[best].x) best = i;
     }
     vec2 shift = vec2(found + ivec2(best % 3, best / 3) - 1);
-    if (costs[best].x > 0.9 * costs[9].x) {
+    // Single blocks tell less than their means when it is dark. They do not overrule that
+    // something moved.
+    const bool moved = kMode == kNoisy && any(greaterThan(abs(found), ivec2(kSmall / 2)));
+    if (!moved && costs[best].x > 0.9 * costs[9].x) {
         shift = vec2(0.0);
     } else if (best == 4) {
         const vec2 low = vec2(costs[3].x, costs[1].x), high = vec2(costs[5].x, costs[7].x);

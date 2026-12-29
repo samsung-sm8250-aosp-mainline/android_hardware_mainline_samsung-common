@@ -363,7 +363,8 @@ be ready within 16 ms. They also do more, for video and stills alike:
    with one texel per Bayer block, as linear light. Noise below the black level
    is kept until the end, as cutting it off would tint the dark.
 2. `motion`: how every tile of 128x128 pixels moved since the previous frame,
-   and `level`: how much the exposure of the sensor changed.
+   and `level`: how much the exposure of the sensor changed. A tile that moves
+   in another way than those around it does like these.
 3. `temporal`: averages every block with the same spot of the previous 4 to 16
    frames, as long as the difference is not more than the noise of the sensor
    explains.
@@ -372,6 +373,13 @@ be ready within 16 ms. They also do more, for video and stills alike:
 5. `develop` and `scale`, or both in one as `direct`: demosaicing, colour
    correction, tone curve and output as I420 of any size. Where colour would be
    nothing but noise, it fades to grey.
+
+In the dark, noise hides what moves: things would leave a trail, and a camera in
+the hand would smear everything. So from 12 frames to average on, a few tiles
+first look for motion much further around, `temporal` also compares the means of
+about 16x16 blocks, and `spatial` smooths more where there are only a few frames
+yet. This takes up to 2 ms for 2160p, so it is only done along with the full
+spatial pass (see below).
 
 A still is made like the frames of the preview, so it has the average of those
 before it, unless it needs another capture mode.

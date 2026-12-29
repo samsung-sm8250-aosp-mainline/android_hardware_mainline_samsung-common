@@ -50,7 +50,7 @@ layout(std140, set = 2, binding = 0) uniform Params {
     float other_limit;  // HDR: limit and ratio of the reference
     float other_ratio;
     int single;       // HDR: the reference is one frame, not what was denoised
-    int unused;
+    int noisy;        // enough to make it hard to tell what moved
     vec4 other_shot;  // HDR: shot and read, of the reference
     vec4 other_read;
     vec4 ccm[3];      // rows

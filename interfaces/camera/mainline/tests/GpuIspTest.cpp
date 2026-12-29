@@ -233,6 +233,35 @@ TEST_F(GpuIspTest, AveragesFrames) {
     EXPECT_NEAR(measure(image).first, dark, 1.0);
 }
 
+TEST_F(GpuIspTest, NoTrailsInTheDark) {
+    // Something that differs from what is behind it by less than the noise goes away.
+    std::mt19937 random(1);
+    std::normal_distribution<double> noise;
+    const IspOptions options = {.gain = 64.0, .analogue_gain = 32.0};
+    I420Image image;
+    const auto mean = [&](int left) {
+        double sum = 0.0;
+        for (int y = 140; y < 220; ++y) {
+            for (int x = left; x < left + 80; ++x) sum += image.y()[y * image.y_stride() + x];
+        }
+        return sum / (80 * 80);
+    };
+    for (int i = 0; i < 20; ++i) {
+        FillWith(V4L2_PIX_FMT_SRGGB10P, [&](int x, int y) {
+            const bool inside = i < 18 && x >= 160 && x < 320 && y >= 100 && y < 260;
+            const double level = inside ? 47.0 : 40.0;
+            // As much noise as the default of Tuning.
+            return 64.0 + level +
+                   noise(random) * std::sqrt(0.1 * 32.0 * level + 0.05 * 1024.0 + 0.3);
+        });
+        ASSERT_TRUE(gpu_.Process(format_, frame_, {.digital_gain = 2.0}, &image, options));
+        if (i == 17) {
+            EXPECT_GE(mean(200), mean(440) + 5.0);
+        }
+    }
+    EXPECT_NEAR(mean(200), mean(440), 1.5);
+}
+
 TEST_F(GpuIspTest, LensShading) {
     std::string text;
     for (const char* color : {"red", "green", "blue"}) {

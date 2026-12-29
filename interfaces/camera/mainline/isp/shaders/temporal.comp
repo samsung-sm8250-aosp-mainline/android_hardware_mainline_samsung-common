@@ -13,9 +13,14 @@ layout(set = 2, binding = 3, rgba16f) uniform writeonly mediump image2D denoised
 layout(set = 2, binding = 5) uniform mediump sampler2D history;
 layout(set = 2, binding = 6, r8) uniform writeonly mediump image2D count;
 layout(set = 2, binding = 7) uniform mediump sampler2D old_count;
+layout(set = 2, binding = 9) uniform sampler2D small_new;
 layout(set = 2, binding = 10, rgba16f) uniform writeonly mediump image2D small_denoised;
+layout(set = 2, binding = 12) uniform sampler2D small_history;
 layout(set = 2, binding = 14) uniform sampler2D motion;
 layout(set = 2, binding = 16) uniform mediump sampler2D lens;
+
+layout(constant_id = 0) const bool kNoisy = false;  // see Params
+const float kMeanChange = 0.45;  // of the square of so many sigmas
 
 // Not blurred by the movement: Catmull-Rom, without the corners.
 mediump vec4 between(vec2 at, vec2 texel) {
@@ -35,23 +40,34 @@ mediump vec4 between(vec2 at, vec2 texel) {
     return sum / (w12.x * w12.y + (w0.x + w3.x) * w12.y + w12.x * (w0.y + w3.y));
 }
 
+vec2 shift_of(vec2 here) {
+    const int size = kSmall * kTile;
+    const vec2 tile = clamp(here / float(size), vec2(p.work.xy / size) + 0.5,
+                            vec2((p.work.zw + size - 1) / size) - 0.5);
+    return textureLod(motion, tile / vec2(textureSize(motion, 0)), 0.0).xy;
+}
+
+bool has_old(vec2 at) {
+    return p.has_history != 0 && all(greaterThanEqual(at, vec2(p.old_work.xy) + 2.0)) &&
+           all(lessThanEqual(at, vec2(p.old_work.zw) - 2.0));
+}
+
+vec4 regain_now() {
+    return p.regain * texelFetch(motion, ivec2(0, textureSize(motion, 0).y - 1), 0).x;
+}
+
 // Stores the block and how many frames are in it; returns the former.
 mediump vec4 average(ivec2 block) {
     const mediump vec4 now = texelFetch(mosaic, block, 0);
     const vec2 here = vec2(block) + 0.5;
-    const ivec2 tiles = textureSize(motion, 0);
-    const int size = kSmall * kTile;
-    const vec2 tile = clamp(here / float(size), vec2(p.work.xy / size) + 0.5,
-                            vec2((p.work.zw + size - 1) / size) - 0.5);
-    const vec2 shift = textureLod(motion, tile / vec2(tiles), 0.0).xy;
+    const vec2 shift = shift_of(here);
     const vec2 at = here + shift;
-    if (p.has_history == 0 || any(lessThan(at, vec2(p.old_work.xy) + 2.0)) ||
-        any(greaterThan(at, vec2(p.old_work.zw) - 2.0))) {
+    if (!has_old(at)) {
         imageStore(denoised, block, now);
         imageStore(count, block, vec4(1.0 / 255.0));
         return now;
     }
-    const vec4 regain = p.regain * texelFetch(motion, ivec2(0, tiles.y - 1), 0).x;
+    const vec4 regain = regain_now();
     const vec2 texel = 1.0 / vec2(textureSize(mosaic, 0));
     mediump vec4 around = vec4(0.0), old_around = vec4(0.0);
     // Each between four blocks: together, most of the 3x3 around this one.
@@ -73,8 +89,27 @@ mediump vec4 average(ivec2 block) {
     // the block alone.
     const float spread = 1.0 + 1.0 / max(frames, 1.0);
     const vec4 far = around - old_around, near = now - old;
-    const float change = max(dot(far * far / (0.16 * spread * noise), vec4(0.25)),
-                             0.45 * dot(near * near / (spread * noise), vec4(0.25)));
+    float change = max(dot(far * far / (0.16 * spread * noise), vec4(0.25)),
+                       0.45 * dot(near * near / (spread * noise), vec4(0.25)));
+    if (kNoisy) {
+        // What noise explains is then as much as things differ from each other. A lot
+        // less of it is left in the small images, and all blocks around here have to come
+        // to the same answer: otherwise, some show what was there and others what is.
+        // Some of the difference is from what is next to it, which moves by parts of a
+        // pixel: that is up to the above.
+        const vec2 small_texel = 1.0 / (float(kSmall) * vec2(textureSize(small_new, 0)));
+        float mean = 0.0;
+        vec4 old_means = vec4(0.0);
+        for (int i = 0; i < 4; ++i) {
+            const vec2 corner = (vec2(i & 1, i >> 1) * 2.0 - 1.0) * float(kSmall);
+            mean += 0.25 * textureLod(small_new, (here + corner) * small_texel, 0.0).x;
+            old_means += 0.25 * textureLod(small_history, (at + corner) * small_texel, 0.0);
+        }
+        const float old_mean = dot(old_means * regain, vec4(0.25));
+        const float mean_noise = dot(noise, vec4(0.25)) * spread / float(16 * kSmall * kSmall);
+        const float off = max(abs(mean - old_mean) - 0.04 * max(mean, old_mean), 0.0);
+        change = max(change, kMeanChange * off * off / mean_noise);
+    }
     const float same = 1.0 - smoothstep(2.0, 5.0, change);
     const float weight = min(frames, p.max_count - 1.0) * same;
     const mediump vec4 result = mix(old, now, 1.0 / (weight + 1.0));
