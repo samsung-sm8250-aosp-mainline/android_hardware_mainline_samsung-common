@@ -1,0 +1,216 @@
+//
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Generic V4L2 based AIDL camera provider HAL for devices running a mainline
+// Linux kernel. See README.md.
+//
+// Soong config variables (namespace "camera_hal_mainline"):
+//   bool run_as_root                 - run the service as root (development).
+//   bool include_all_permission_xmls - ship the feature XMLs of every kind of
+//                                      camera the HAL can provide (back,
+//                                      front, external).
+
+cc_defaults {
+    name: "android.hardware.camera.provider-service.mainline_defaults.samsung",
+    vendor: true,
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wthread-safety",
+    ],
+    local_include_dirs: ["."],
+    defaults: ["android.hardware.graphics.common-ndk_static"],
+    shared_libs: [
+        "libbase",
+        "libbinder_ndk",
+        "libcamera_metadata",
+        "libcutils",
+        "libexif",
+        "libfmq",
+        "libhwdb",
+        "libjpeg",
+        "liblog",
+        "libsync",
+        "libui",
+        "libutils",
+        "libyuv",
+    ],
+    // The interface libraries are linked statically: the service does not
+    // depend on them being installed, and neither does the unit test, which
+    // runs outside of the APEX.
+    static_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.common-helper",
+        "android.hardware.camera.device-V4-ndk",
+        "android.hardware.camera.metadata-V3-ndk",
+        "android.hardware.camera.provider-V4-ndk",
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+    ],
+}
+
+// Everything but main(), shared by the service and the unit tests.
+cc_library_static {
+    name: "libcamera_provider_mainline.samsung",
+    defaults: ["android.hardware.camera.provider-service.mainline_defaults.samsung"],
+    srcs: [
+        "Properties.cpp",
+        "config/CameraHwdb.cpp",
+        "convert/FormatConverter.cpp",
+        "convert/Image.cpp",
+        "device/CameraDescription.cpp",
+        "device/CameraDevice.cpp",
+        "device/RequestTemplates.cpp",
+        "device/StreamPlanner.cpp",
+        "flash/Flash.cpp",
+        "flash/FlashLed.cpp",
+        "isp/BayerFormat.cpp",
+        "isp/Isp3A.cpp",
+        "isp/SoftIsp.cpp",
+        "jpeg/JpegEncoder.cpp",
+        "jpeg/JpegOutput.cpp",
+        "provider/CameraIdAllocator.cpp",
+        "provider/CameraProvider.cpp",
+        "provider/DeviceMonitor.cpp",
+        "provider/Discovery.cpp",
+        "provider/MediaPipeline.cpp",
+        "session/CameraDeviceSession.cpp",
+        "session/CaptureStream.cpp",
+        "session/DeviceControls.cpp",
+        "session/FlashControl.cpp",
+        "session/GrallocBuffers.cpp",
+        "session/PipelineController.cpp",
+        "session/RequestSettings.cpp",
+        "utils/Metadata.cpp",
+        "utils/Sysfs.cpp",
+        "v4l2/Controls.cpp",
+        "v4l2/MediaDevice.cpp",
+        "v4l2/PixelFormats.cpp",
+        "v4l2/SubDevice.cpp",
+        "v4l2/V4l2VideoDevice.cpp",
+    ],
+    visibility: [":__subpackages__"],
+}
+
+cc_binary {
+    name: "android.hardware.camera.provider-service.mainline.samsung",
+    stem: "android.hardware.camera.provider-service.mainline",
+    defaults: ["android.hardware.camera.provider-service.mainline_defaults.samsung"],
+    relative_install_path: "hw",
+    installable: false, // installed through the APEX
+    srcs: ["main.cpp"],
+    static_libs: ["libcamera_provider_mainline.samsung"],
+}
+
+cc_test {
+    name: "camera_provider_mainline_test.samsung",
+    defaults: ["android.hardware.camera.provider-service.mainline_defaults.samsung"],
+    srcs: [
+        "tests/CameraDescriptionTest.cpp",
+        "tests/CameraHwdbTest.cpp",
+        "tests/CameraIdAllocatorTest.cpp",
+        "tests/DiscoveryTest.cpp",
+        "tests/FakeGraphicBuffers.cpp",
+        "tests/FakeMedia.cpp",
+        "tests/FakeVideoDevice.cpp",
+        "tests/FlashControlTest.cpp",
+        "tests/FlashTest.cpp",
+        "tests/FormatConverterTest.cpp",
+        "tests/IspTest.cpp",
+        "tests/JpegTest.cpp",
+        "tests/MediaPipelineTest.cpp",
+        "tests/MetadataTest.cpp",
+        "tests/PixelFormatsTest.cpp",
+        "tests/PropertiesTest.cpp",
+        "tests/RequestSettingsTest.cpp",
+        "tests/RequestTemplatesTest.cpp",
+        "tests/SessionTest.cpp",
+        "tests/StreamPlannerTest.cpp",
+        "tests/SysfsTest.cpp",
+    ],
+    static_libs: [
+        "libcamera_provider_mainline.samsung",
+        "libgmock",
+    ],
+    test_suites: ["device-tests"],
+}
+
+// Lets the service load libraries (the gralloc mapper and its
+// dependencies) from /vendor and /odm.
+linker_config {
+    name: "com.android.hardware.camera.provider.mainline-linker-config.samsung",
+    src: "apex_linkerconfig.json",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "android.hardware.camera.provider-service.mainline.rc.samsung",
+    filename: "android.hardware.camera.provider-service.mainline.rc",
+    src: "android.hardware.camera.provider-service.mainline.rc",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "android.hardware.camera.provider-service.mainline-as-root.rc.samsung",
+    filename: "android.hardware.camera.provider-service.mainline-as-root.rc",
+    src: "android.hardware.camera.provider-service.mainline-as-root.rc",
+    installable: false,
+}
+
+// frameworks/native/data/etc has no prebuilt_etc modules for these two.
+prebuilt_etc {
+    name: "android.hardware.camera.mainline.xml.samsung",
+    filename: "android.hardware.camera.mainline.xml",
+    src: "permissions/android.hardware.camera.xml",
+    sub_dir: "permissions",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "android.hardware.camera.external.mainline.xml.samsung",
+    filename: "android.hardware.camera.external.mainline.xml",
+    src: "permissions/android.hardware.camera.external.xml",
+    sub_dir: "permissions",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "android.hardware.camera.provider-service.mainline.xml.samsung",
+    filename: "android.hardware.camera.provider-service.mainline.xml",
+    src: "android.hardware.camera.provider-service.mainline.xml",
+    sub_dir: "vintf",
+    installable: false,
+}
+
+// The APEX manifest keeps the name "com.android.hardware.camera.provider" so
+// that this module can be installed as an alternative implementation of the
+// camera provider (multi-install APEX).
+apex {
+    name: "com.android.hardware.camera.provider.mainline.samsung",
+    overrides: ["com.android.hardware.camera.provider.mainline"],
+    manifest: "apex_manifest.json",
+    file_contexts: "file_contexts",
+    key: "com.android.hardware.key",
+    certificate: ":com.android.hardware.certificate",
+    updatable: false,
+    vendor: true,
+
+    binaries: ["android.hardware.camera.provider-service.mainline.samsung"],
+    prebuilts: [
+        "android.hardware.camera.provider-service.mainline.xml.samsung",
+        "com.android.hardware.camera.provider.mainline-linker-config.samsung",
+    ] + select(soong_config_variable("camera_hal_mainline", "run_as_root"), {
+        true: ["android.hardware.camera.provider-service.mainline-as-root.rc.samsung"],
+        default: ["android.hardware.camera.provider-service.mainline.rc.samsung"],
+    }) + select(soong_config_variable("camera_hal_mainline", "include_all_permission_xmls"), {
+        true: [
+            "android.hardware.camera.mainline.xml.samsung",
+            "android.hardware.camera.external.mainline.xml.samsung",
+            "android.hardware.camera.front.prebuilt.xml",
+        ],
+        default: [],
+    }),
+}

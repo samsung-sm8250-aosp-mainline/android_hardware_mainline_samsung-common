@@ -1,0 +1,7 @@
+service vendor.vibrator-mainline /apex/com.android.hardware.vibrator/bin/hw/android.hardware.vibrator-service.mainline
+    class hal
+    user system
+    group system input
+
+on property:apex.com.android.hardware.vibrator.ready=true
+    start vendor.vibrator-mainline

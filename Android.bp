@@ -1,0 +1,10 @@
+//
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Everything that is not changed here (vendor.mainline.audio, the audio settings
+// app, libhwdb, ...) comes from hardware/mainline/common.
+soong_namespace {
+    imports: ["hardware/mainline/common"],
+}

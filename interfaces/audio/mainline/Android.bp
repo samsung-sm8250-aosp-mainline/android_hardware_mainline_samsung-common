@@ -1,0 +1,320 @@
+//
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Generic alsa-lib / alsa-ucm-conf based AIDL audio HAL for devices running a
+// mainline Linux kernel. See README.md.
+//
+// Soong config variables (namespace "mainline_audio"):
+//   bool disable_bluetooth  - leave the Bluetooth audio module (and the
+//                             Bluetooth audio provider HAL bundled with it)
+//                             out of the APEX. Set it when the device ships
+//                             its own IBluetoothAudioProviderFactory.
+//   bool internal_effects   - bundle an effect HAL (IFactory/default: the
+//                             example effect service, its plug-ins and
+//                             configuration) into the APEX. Unset by default:
+//                             the device is expected to provide its own AIDL
+//                             effect HAL, e.g. the legacy library wrapper in
+//                             ../effect/legacy. Exactly one IFactory/default
+//                             may be installed on a device.
+//   bool ffmpeg_passthrough - pack DTS-HD (incl. Master Audio) and Dolby
+//                             TrueHD for HDMI passthrough with FFmpeg
+//                             (external/ffmpeg: libavformat's "spdif" muxer
+//                             and libavcodec's parsers, LGPL-2.1 shared
+//                             libraries that end up in the APEX). Unset by
+//                             default: those formats are then not offered.
+//                             FFmpeg is built for 64-bit only.
+
+cc_defaults {
+    name: "android.hardware.audio.service-aidl.mainline_defaults.samsung",
+    vendor: true,
+    defaults: [
+        // Shared library set and BACKEND_NDK of the example HAL.
+        "aidlaudioservice_defaults",
+        "latest_android_hardware_audio_core_ndk_shared",
+        "latest_android_hardware_audio_core_sounddose_ndk_shared",
+        "latest_android_hardware_audio_effect_ndk_shared",
+        "latest_android_hardware_bluetooth_audio_ndk_shared",
+        "latest_android_media_audio_common_types_ndk_shared",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wthread-safety",
+        "-DBACKEND_NDK",
+        "-include android-base/errno_restorer.h",
+    ],
+}
+
+cc_binary {
+    name: "android.hardware.audio.service-aidl.mainline.samsung",
+    stem: "android.hardware.audio.service-aidl.mainline",
+    relative_install_path: "hw",
+    defaults: ["android.hardware.audio.service-aidl.mainline_defaults.samsung"],
+    srcs: [
+        "main.cpp",
+        "MainlineConfig.cpp",
+        "ModuleMainline.cpp",
+        "Properties.cpp",
+        "control/ControlService.cpp",
+        "control/MixerSettings.cpp",
+        "control/OutputSettingsStore.cpp",
+        "control/SettingsStore.cpp",
+        "control/StateStore.cpp",
+        "dsp/OutputConfig.cpp",
+        "dsp/OutputConfigs.cpp",
+        "dsp/OutputProcessor.cpp",
+        "alsa/AlsaCard.cpp",
+        "alsa/AlsaControls.cpp",
+        "alsa/AlsaError.cpp",
+        "alsa/AlsaFormat.cpp",
+        "alsa/AlsaMixer.cpp",
+        "alsa/AlsaPcm.cpp",
+        "alsa/HdaFrontPanel.cpp",
+        "passthrough/AlsaHdmiControl.cpp",
+        "passthrough/Eld.cpp",
+        "passthrough/Encoder.cpp",
+        "passthrough/Format.cpp",
+        "passthrough/PassthroughSink.cpp",
+        "passthrough/Probe.cpp",
+        "passthrough/Quirks.cpp",
+        "passthrough/SinkCapabilities.cpp",
+        "routing/ConfigurationBuilder.cpp",
+        "routing/DeviceInventory.cpp",
+        "routing/PcmArbiter.cpp",
+        "routing/RoutingController.cpp",
+        "stream/FastPeriods.cpp",
+        "stream/NullDevice.cpp",
+        "stream/StreamMainline.cpp",
+        "ucm/UcmDeviceMapper.cpp",
+        "ucm/UcmManager.cpp",
+    ] + select(soong_config_variable("mainline_audio", "ffmpeg_passthrough"), {
+        true: ["passthrough/FfmpegEncoder.cpp"],
+        default: [],
+    }),
+    // "spdif/include" before the include directories of the dependencies:
+    // libaudioutils exports the upstream headers of the forked libaudiospdif
+    // under the same paths.
+    local_include_dirs: [
+        ".",
+        "spdif/include",
+    ],
+    static_libs: [
+        // Module / Stream / Config infrastructure and the r_submix and
+        // bluetooth modules of the example HAL.
+        "libaudioserviceexampleimpl",
+        // IEC 61937 packer, used through passthrough/Encoder.* only.
+        "libaudiospdif.mainline.samsung",
+    ],
+    shared_libs: [
+        "android.hardware.bluetooth.audio-impl",
+        "vendor.mainline.audio-V2-ndk",
+        "libapexsupport",
+        "libasound",
+        "libaudio_aidl_conversion_common_ndk",
+        "libbluetooth_audio_session_aidl",
+        "liblog",
+        "libmedia_helper",
+        "libstagefright_foundation",
+        "libutils",
+    ] + select(soong_config_variable("mainline_audio", "ffmpeg_passthrough"), {
+        true: [
+            "libavcodec",
+            "libavformat",
+            "libavutil",
+        ],
+        default: [],
+    }),
+    cflags: select(soong_config_variable("mainline_audio", "disable_bluetooth"), {
+        true: [],
+        default: ["-DMAINLINE_AUDIO_WITH_BLUETOOTH"],
+    }) + select(soong_config_variable("mainline_audio", "ffmpeg_passthrough"), {
+        true: ["-DMAINLINE_AUDIO_WITH_FFMPEG"],
+        default: [],
+    }),
+    installable: false, // installed in the APEX below
+}
+
+// --- Files installed into the APEX ------------------------------------------
+
+linker_config {
+    name: "com.android.hardware.audio.mainline-linker-config.samsung",
+    src: "apex_linkerconfig.json",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "android.hardware.audio.service-aidl.mainline.rc.samsung",
+    filename: "android.hardware.audio.service-aidl.mainline.rc",
+    src: "android.hardware.audio.service-aidl.mainline.rc",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "android.hardware.audio.service-aidl.mainline.xml.samsung",
+    filename: "android.hardware.audio.service-aidl.mainline.xml",
+    src: "android.hardware.audio.service-aidl.mainline.xml",
+    sub_dir: "vintf",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "android.hardware.audio.service-aidl.mainline-bluetooth.xml.samsung",
+    filename: "android.hardware.audio.service-aidl.mainline-bluetooth.xml",
+    src: "android.hardware.audio.service-aidl.mainline-bluetooth.xml",
+    sub_dir: "vintf",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "android.hardware.audio.service-aidl.mainline-effects.rc.samsung",
+    filename: "android.hardware.audio.service-aidl.mainline-effects.rc",
+    src: "android.hardware.audio.service-aidl.mainline-effects.rc",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "android.hardware.audio.service-aidl.mainline-effects.xml.samsung",
+    filename: "android.hardware.audio.service-aidl.mainline-effects.xml",
+    src: "android.hardware.audio.service-aidl.mainline-effects.xml",
+    sub_dir: "vintf",
+    installable: false,
+}
+
+// Effect configuration read by the example effect service from
+// /apex/<name>/etc/audio_effects_config.xml.
+prebuilt_etc {
+    name: "audio_effects_config.mainline.xml.samsung",
+    filename: "audio_effects_config.xml",
+    src: "config/audio_effects_config.xml",
+    installable: false,
+}
+
+// Audio policy engine configuration served through IConfig.getEngineConfig().
+// A copy of the AOSP phone example; a device may override it by placing an
+// audio_policy_engine_configuration.xml into /vendor/etc.
+prebuilt_etc {
+    name: "audio_policy_engine_configuration.mainline.xml.samsung",
+    filename: "audio_policy_engine_configuration.xml",
+    src: "config/audio_policy_engine_configuration.xml",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "audio_policy_engine_product_strategies.mainline.xml.samsung",
+    filename: "audio_policy_engine_product_strategies.xml",
+    src: "config/audio_policy_engine_product_strategies.xml",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "audio_policy_engine_stream_volumes.mainline.xml.samsung",
+    filename: "audio_policy_engine_stream_volumes.xml",
+    src: "config/audio_policy_engine_stream_volumes.xml",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "audio_policy_engine_default_stream_volumes.mainline.xml.samsung",
+    filename: "audio_policy_engine_default_stream_volumes.xml",
+    src: "config/audio_policy_engine_default_stream_volumes.xml",
+    installable: false,
+}
+
+// --- APEX -------------------------------------------------------------------
+
+// The manifest keeps the name "com.android.hardware.audio" so that this APEX
+// can be multi-installed next to the example one; apexd activates one of them.
+apex {
+    name: "com.android.hardware.audio.mainline.samsung",
+    overrides: ["com.android.hardware.audio.mainline"],
+    manifest: "apex_manifest.json",
+    file_contexts: "file_contexts",
+    key: "com.android.hardware.key",
+    certificate: ":com.android.hardware.certificate",
+    updatable: false,
+    vendor: true,
+
+    binaries: [
+        "android.hardware.audio.service-aidl.mainline.samsung",
+    ] + select(soong_config_variable("mainline_audio", "internal_effects"), {
+        true: [
+            // Effects: the unmodified example effect service with its plug-ins.
+            "android.hardware.audio.effect.service-aidl.example",
+        ],
+        default: [],
+    }),
+    native_shared_libs: select(soong_config_variable("mainline_audio", "internal_effects"), {
+        true: [
+            "libaecsw",
+            "libagc1sw",
+            "libagc2sw",
+            "libbassboostsw",
+            "libbundleaidl",
+            "libdownmixaidl",
+            "libdynamicsprocessingaidl",
+            "libenvreverbsw",
+            "libequalizersw",
+            "liberaser",
+            "libextensioneffect",
+            "libhapticgeneratoraidl",
+            "libloudnessenhanceraidl",
+            "libnssw",
+            "libpreprocessingaidl",
+            "libpresetreverbsw",
+            "libreverbaidl",
+            "libspatializersw",
+            "libvirtualizersw",
+            "libvisualizeraidl",
+            "libvolumesw",
+        ],
+        default: [],
+    }),
+    // The settings app (settings/), a vendor privileged app.
+    apps: ["MainlineAudioSettings"],
+    prebuilts: [
+        "com.android.hardware.audio.mainline-linker-config.samsung",
+        "android.hardware.audio.service-aidl.mainline.rc.samsung",
+        "android.hardware.audio.service-aidl.mainline.xml.samsung",
+        "audio_policy_engine_configuration.mainline.xml.samsung",
+        "audio_policy_engine_product_strategies.mainline.xml.samsung",
+        "audio_policy_engine_stream_volumes.mainline.xml.samsung",
+        "audio_policy_engine_default_stream_volumes.mainline.xml.samsung",
+    ] + select(soong_config_variable("mainline_audio", "internal_effects"), {
+        true: [
+            "android.hardware.audio.service-aidl.mainline-effects.rc.samsung",
+            "android.hardware.audio.service-aidl.mainline-effects.xml.samsung",
+            "audio_effects_config.mainline.xml.samsung",
+            "audio_eraser_classifier_model",
+            "audio_eraser_separator_model",
+        ],
+        default: [],
+    }) + select(soong_config_variable("mainline_audio", "disable_bluetooth"), {
+        true: [],
+        default: [
+            "android.hardware.audio.service-aidl.mainline-bluetooth.xml.samsung",
+            "android.hardware.bluetooth.audio.xml",
+        ],
+    }),
+    required: [
+        // alsa-lib configuration database (/vendor/etc/alsa) and the UCM
+        // top-level files. Card specific UCM profiles are selected by the
+        // product, see README.md.
+        "alsa_lib_conf",
+        "alsa_lib_conf_cards",
+        "alsa_lib_conf_ctl",
+        "alsa_lib_conf_pcm",
+        "alsa-ucm-conf-base",
+    ] + select(soong_config_variable("mainline_audio", "disable_bluetooth"), {
+        true: [],
+        default: [
+            "aidl_audio_set_configurations_bfbs",
+            "aidl_default_audio_set_configurations_json",
+            "aidl_audio_set_scenarios_bfbs",
+            "aidl_default_audio_set_scenarios_json",
+            "hfp_codec_capabilities_xml",
+        ],
+    }),
+}
