@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 #include <android-base/logging.h>
 
@@ -19,36 +20,40 @@ namespace {
 // How far around to look, as a share of the width.
 constexpr int kRadiusShare = 14;
 // Contrast, in stops, from which on something is an edge rather than a detail.
-constexpr double kEdge = 0.45;
-// How much more details stand out in bright parts, where the curve leaves less contrast:
-// for clouds. Not close to edges, where a narrow strip of sky would get too bright.
-constexpr float kClarity = 6.0f;
-// Share of the image that may be too bright all the same: the sun, or a lamp.
-constexpr double kTooBright = 0.003;
-// Linear light up to which nothing gets darker: walls, and faces.
-constexpr double kKnee = 0.23;
-// What the brightest parts become with a lot of contrast. The clouds of a bright sky
-// need room above that.
-constexpr double kHighlights = 0.55;
-// Weight of a brightness that nothing in the image has, where the mean of those above
-// kKnee is 1, and the most that one can have.
-constexpr double kLeastWeight = 0.06;
-constexpr double kMostWeight = 12.0;
-// How much more contrast than in reality the brightest parts may get, for clouds.
-constexpr double kSkyContrast = 0.8;
-// Added right after kKnee, for a gradual change.
-constexpr double kKneeWeight = 0.5;
-// Darker than this, a scene with a lot of contrast gets brighter: by this power, and even
-// more from one stop below, but by so many stops at most.
-constexpr double kShadows = kKnee;
-constexpr double kShadowPower = 0.32;
-constexpr double kDeepShadowPower = 0.15;
-constexpr double kShadowStops = 1.1;
-// With a lot of contrast, all but the brightest parts get darker again by so many stops:
-// five steps of the exposure compensation. That leaves the sky more contrast, too.
-constexpr double kDarker = 5.0 / 6.0;
-// Stops beyond an ordinary image that are a lot of contrast.
-constexpr double kManyStops = 1.5;
+constexpr double kEdge = 0.8;
+// How much more details stand out in bright parts, where the curve leaves less contrast.
+constexpr float kClarity = 1.0f;
+// How much of the change depends on the spot itself rather than on what is around it.
+constexpr float kGlobal = 0.1f;
+// Share of the image that may be too bright all the same: the sun, or a lamp. What is
+// small does not count for more than so many stops above the rest either, such as the sun
+// between leaves: everything else would get dull.
+constexpr double kTooBright = 0.004;
+constexpr double kSmallBright = 0.03;
+constexpr double kSmallStops = 1.2;
+// Linear light of what is neither bright nor dark, for a scene that is darker around than
+// that, how much of the difference to make up for, and by how many stops at most.
+constexpr double kMiddle = 0.16;
+constexpr double kLift = 0.5;
+constexpr double kMostLift = 1.0;
+// How much of what the middle gets the shadows get as well.
+constexpr double kShadows = 0.6;
+
+// The curves of the camera of this phone's own software, for scenes with more and more
+// contrast: by how many stops to brighten what is so many half stops below the brightest.
+struct Curve {
+    double most;
+    std::array<double, 22> stops;
+};
+constexpr Curve kCurves[] = {
+        {0.0, {}},
+        {1.12, {0.00, 0.15, 0.42, 0.67, 0.88, 1.02, 1.12, 1.11, 1.04, 0.93, 0.80,
+                0.71, 0.60, 0.53, 0.49, 0.43, 0.37, 0.31, 0.27, 0.22, 0.16, 0.12}},
+        {2.07, {0.00, 0.11, 0.36, 0.65, 0.93, 1.21, 1.53, 1.74, 1.90, 2.02, 2.07,
+                2.07, 1.98, 1.83, 1.66, 1.43, 1.19, 0.97, 0.79, 0.65, 0.49, 0.39}},
+        {2.60, {0.00, 0.06, 0.28, 0.59, 0.93, 1.28, 1.74, 2.05, 2.30, 2.48, 2.58,
+                2.60, 2.51, 2.35, 2.15, 1.87, 1.59, 1.31, 1.08, 0.88, 0.69, 0.57}},
+};
 
 // The mean of up to 2 * radius + 1 values around each, in both directions.
 void Blur(const std::vector<float>& in, Size size, int radius, std::vector<float>* out) {
@@ -83,74 +88,27 @@ void Blur(const std::vector<float>& in, Size size, int radius, std::vector<float
     }
 }
 
-// Binary logarithms of what the brightness of every step becomes. `share` is how much
-// of the image has it, and `top` the brightest there is.
-std::array<double, HdrLook::kSteps> MakeCurve(const std::array<double, HdrLook::kSteps>& share,
-                                              double exposure, double top) {
-    constexpr int kSteps = HdrLook::kSteps;
-    constexpr double kStep = 1.0 / HdrLook::kStepsPerStop;
-    const double stops = std::log2(top);
-    const double much = std::clamp(stops / kManyStops, 0.0, 1.0);
-    const double knee = std::log2(kKnee);
-    const double darker = kDarker * much;
-    const double first = HdrLook::kFirst + std::log2(exposure);
-
-    // The stops between the knee and the top have to fit in fewer. Those that a lot of
-    // the image has keep more of their contrast, but never get more than there was: Ward's
-    // histogram adjustment. Right after the knee it gets less slowly.
-    std::array<double, kSteps> weights = {};
-    double sum = 0.0;
-    int count = 0;
-    for (int i = 0; i < kSteps; ++i) {
-        const double light = first + i * kStep;
-        if (light <= knee || light > stops) continue;
-        for (int j = -1; j <= 1; ++j) {
-            weights[i] += share[std::clamp(i + j, 0, kSteps - 1)] * (2 - std::abs(j)) / 4.0;
-        }
-        sum += weights[i];
-        ++count;
-    }
-    for (int i = 0; i < kSteps; ++i) {
-        const double above = first + i * kStep - knee;
-        weights[i] = sum > 0.0 ? std::min(weights[i] * count / sum, kMostWeight) : 1.0;
-        weights[i] = kLeastWeight + weights[i] + kKneeWeight * std::max(1.0 - 2.0 * above, 0.0);
-    }
-
-    std::array<double, kSteps> curve;
-    const auto fill = [&](double scale) {
-        double value = 0.0;
-        for (int i = 0; i < kSteps; ++i) {
-            const double light = first + i * kStep;
-            if (light <= knee) {
-                value = light;
-                const double dark = std::max(std::log2(kShadows) - light, 0.0);
-                const double lift =
-                        kShadowPower * dark + kDeepShadowPower * std::max(dark - 1.0, 0.0);
-                curve[i] = light + std::min(lift, kShadowStops) * much - darker;
-                continue;
-            }
-            const double from = std::max(light - kStep, knee);
-            if (i == 0 || light - kStep <= knee) value = knee - darker;
-            const double most =
-                    1.0 + kSkyContrast * much * std::clamp(light - knee - 1.0, 0.0, 1.0);
-            value += (light - from) * std::min(scale * weights[i], most);
-            curve[i] = value;
-        }
-        // At the top itself, which is between two steps.
-        const double last = (stops - first) / kStep;
-        const int i = std::clamp(static_cast<int>(last), 0, kSteps - 2);
-        const double part = std::clamp(last - i, 0.0, 1.0);
-        return curve[i] + (curve[i + 1] - curve[i]) * part;
+// By how many stops to brighten what is `below` stops below the brightest, where the middle
+// gets `most` of them.
+double Brighten(double below, double most) {
+    if (below <= 0.0 || most <= 0.0) return 0.0;
+    const Curve& last = *std::rbegin(kCurves);
+    // Even more contrast than those are for takes more stops from white to the middle.
+    const double stretch = std::max(most / last.most, 1.0);
+    const double wanted = most / stretch;
+    int i = 1;
+    while (wanted > kCurves[i].most) ++i;
+    const double part = (wanted - kCurves[i - 1].most) / (kCurves[i].most - kCurves[i - 1].most);
+    const auto at = [](const Curve& curve, double x) {
+        const int k = std::min(static_cast<int>(x), static_cast<int>(curve.stops.size()) - 2);
+        const double f = std::min(x - k, 1.0);
+        // The most that there is up to here, for the shadows.
+        const double top = *std::max_element(curve.stops.begin(), curve.stops.begin() + k + 1);
+        const double value = curve.stops[k] + (curve.stops[k + 1] - curve.stops[k]) * f;
+        return value + (std::max(top, value) - value) * kShadows;
     };
-    const double most = std::log2(kHighlights) * much;
-    double low = 0.0, high = 1.0 / kLeastWeight;
-    if (fill(high) <= most + 1e-3) return curve;
-    for (int i = 0; i < 30; ++i) {
-        const double middle = (low + high) / 2.0;
-        (fill(middle) > most ? high : low) = middle;
-    }
-    fill(low);
-    return curve;
+    const double x = below / stretch * 2.0;
+    return stretch * (at(kCurves[i - 1], x) * (1.0 - part) + at(kCurves[i], x) * part);
 }
 
 }  // namespace
@@ -175,17 +133,16 @@ HdrLook MakeHdrLook(const HdrLight& light, double exposure) {
     std::vector<float> mean, square;
     Blur(values, light.size, radius, &mean);
     Blur(squares, light.size, radius, &square);
-    const auto knee = static_cast<float>(std::log2(kKnee));
     std::vector<float>& slopes = squares;
     std::vector<float> offsets(count);
     for (size_t i = 0; i < count; ++i) {
         const float variance = std::max(square[i] - mean[i] * mean[i], 0.0f);
         slopes[i] = variance / (variance + static_cast<float>(kEdge * kEdge));
         const float smooth = 1.0f - slopes[i];
-        const float bright = std::clamp((mean[i] - knee) / 2.0f, 0.0f, 1.0f);
+        const float bright = std::clamp((mean[i] + 2.0f) / 2.0f, 0.0f, 1.0f);
         const float flat = smooth * (1.0f + kClarity * bright * smooth * smooth);
-        slopes[i] = 1.0f - flat;
-        offsets[i] = mean[i] * flat;
+        slopes[i] = 1.0f - flat * (1.0f - kGlobal);
+        offsets[i] = mean[i] * flat * (1.0f - kGlobal);
     }
     std::vector<float> slope, offset;
     Blur(slopes, light.size, radius, &slope);
@@ -194,23 +151,33 @@ HdrLook MakeHdrLook(const HdrLight& light, double exposure) {
     for (size_t i = 0; i < count; ++i) look.around[i] = {slope[i], offset[i]};
 
     const std::vector<float> logarithms = values;
-    const auto nth = values.begin() +
-                     static_cast<ptrdiff_t>(static_cast<double>(count - 1) * (1.0 - kTooBright));
-    std::nth_element(values.begin(), nth, values.end());
-    const double top = std::max(std::exp2(static_cast<double>(*nth)) * exposure, 1.0);
-    // How bright it is around, rather than every detail.
-    std::array<double, HdrLook::kSteps> share = {};
+    const auto brightest = [&values](double share) -> double {
+        const auto nth = values.begin() + static_cast<ptrdiff_t>(
+                static_cast<double>(values.size() - 1) * (1.0 - share));
+        std::nth_element(values.begin(), nth, values.end());
+        return *nth;
+    };
+    const double brighter = std::log2(exposure);
+    const double top = std::max(std::min(brightest(kTooBright),
+                                         brightest(kSmallBright) + kSmallStops) + brighter, 0.0);
+    // How bright it is around once it has as much contrast as an image can show.
+    double mean_light = 0.0;
     for (size_t i = 0; i < count; ++i) {
-        const double around = slope[i] * logarithms[i] + offset[i];
-        const auto step =
-                static_cast<int>(std::lround((around - HdrLook::kFirst) * HdrLook::kStepsPerStop));
-        share[std::clamp(step, 0, HdrLook::kSteps - 1)] += 1.0;
+        const double around = slope[i] * logarithms[i] + offset[i] + brighter;
+        mean_light += around - top + Brighten(top - around, top);
     }
-    const auto curve = MakeCurve(share, exposure, top);
+    mean_light /= static_cast<double>(count);
+    // Without anything too bright there is nothing to make up for.
+    const double lift = std::clamp(kLift * (std::log2(kMiddle) - mean_light), 0.0, kMostLift) *
+                        std::min(top, 1.0);
     for (int i = 0; i < HdrLook::kSteps; ++i) {
-        look.gain[i] = static_cast<float>(curve[i] - HdrLook::kFirst - i / HdrLook::kStepsPerStop);
+        const double around = HdrLook::kFirst + i / HdrLook::kStepsPerStop + brighter;
+        look.gain[i] = static_cast<float>(brighter - top + Brighten(top - around, top + lift) -
+                                          std::max(around - top, 0.0));
     }
-    LOG(DEBUG) << "HDR: the brightest is " << top << " times what an ordinary image shows";
+    LOG(DEBUG) << "HDR: the brightest is " << std::exp2(top)
+              << " times what an ordinary image shows, the middle gets " << std::exp2(lift)
+              << " times as bright";
     return look;
 }
 

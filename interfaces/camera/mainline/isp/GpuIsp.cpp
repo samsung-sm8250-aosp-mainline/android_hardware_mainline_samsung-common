@@ -62,11 +62,13 @@ enum Pass {
     kTemporal,
     kSpatial,
     kSpatialLight,
-    // From what the spatial pass or, without one, the temporal pass left.
+    // From what the spatial pass or, without one, the temporal pass left, or that for HDR.
     kDevelop,
     kDevelopTemporal,
+    kDevelopHdr,
     kDirect,
     kDirectTemporal,
+    kDirectHdr,
     kScaleCopy,
     kScaleReduce,
     kScaleEnlarge,
@@ -333,7 +335,8 @@ class VulkanIsp : public GpuIsp {
         const int effort = job.budget_ms > 0.0 ? effort_ : kMaxEffort;
         params_->fade = FadeColor(job, effort);
         RecordDenoising(effort);
-        RecordOutput(job, layout, effort == 1);
+        RecordOutput(job, layout, effort == 1 ? kDevelopTemporal : kDevelop,
+                     effort == 1 ? kDirectTemporal : kDirect);
         if (!End()) return false;
         submitted_ = true;
         submit_time_ = std::chrono::steady_clock::now();
@@ -473,7 +476,7 @@ class VulkanIsp : public GpuIsp {
         StartWriting(mosaic_);
         DispatchWork(kSpatialHdr);
         StopWriting(mosaic_);
-        RecordOutput(reference_, layout, false);
+        RecordOutput(reference_, layout, kDevelopHdr, kDirectHdr);
         if (!End() || !Wait()) return false;
         result_ = MakeResult(*output, reference_, layout);
         return Lend(out);
@@ -937,14 +940,13 @@ class VulkanIsp : public GpuIsp {
     }
 
     // From the denoised mosaic, or what is left when the last pass was left out, to the
-    // output.
-    void RecordOutput(const Job& job, const Layout& layout, bool from_temporal) {
+    // output: with `develop` and scaling, or `direct`.
+    void RecordOutput(const Job& job, const Layout& layout, Pass develop, Pass direct) {
         const Size& developed = layout.developed;
-        Pass last = from_temporal ? kDirectTemporal : kDirect;
+        Pass last = direct;
         if (!layout.direct) {
             StartWriting(developed_);
-            Dispatch(from_temporal ? kDevelopTemporal : kDevelop,
-                     Groups(developed.width, job.half ? 8 : 32),
+            Dispatch(develop, Groups(developed.width, job.half ? 8 : 32),
                      Groups(developed.height, job.half ? 8 : 16));
             StopWriting(developed_);
             // A single read per pixel is enough for sizes this close, such as 4032
@@ -1202,8 +1204,10 @@ class VulkanIsp : public GpuIsp {
                 {kSpatialShader, sizeof(kSpatialShader), 1},
                 {kDevelopShader, sizeof(kDevelopShader), 0},
                 {kDevelopShader, sizeof(kDevelopShader), 1},
+                {kDevelopShader, sizeof(kDevelopShader), 2},
                 {kDirectShader, sizeof(kDirectShader), 0},
                 {kDirectShader, sizeof(kDirectShader), 1},
+                {kDirectShader, sizeof(kDirectShader), 2},
                 {kScaleShader, sizeof(kScaleShader), 0},
                 {kScaleShader, sizeof(kScaleShader), 1},
                 {kScaleShader, sizeof(kScaleShader), 2},

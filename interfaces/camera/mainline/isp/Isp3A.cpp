@@ -55,6 +55,8 @@ constexpr double kAeSeconds = 0.17;
 constexpr double kAeSpotSeconds = 0.1;
 // Time to tell the sensor everything, before it starts to read a frame.
 constexpr int64_t kWriteNs = 2'000'000;
+// By how many stops another exposure has to fit better than the one that a frame should have.
+constexpr double kSureStops = 0.5;
 // Stops off the target for AE to start moving, for how long, and to stop.
 constexpr double kAeStart = 0.20;
 constexpr double kAeStartSeconds = 0.08;
@@ -111,6 +113,7 @@ void Isp3A::Start(int32_t frame_height, int64_t frame_ns, int64_t now_ns) {
     readout_ns_ = static_cast<double>(frame_ns);
     gain_ = 0;
     settings_.clear();
+    old_.reset();
     StopBracket();
     held_back_ = 1.0;
     flicker_.Reset();
@@ -260,9 +263,29 @@ void Isp3A::BeginFrame(int64_t timestamp_ns, int64_t now_ns) {
                 static_cast<int64_t>(static_cast<double>(frame_ns_) * frame_scale() + readout_ns_) +
                 (frame_ns_ > 0 ? kWriteNs : 0);
         while (settings_.size() > 1 && settings_[1].time_ns + wait <= timestamp_ns_) {
+            old_ = settings_.front();
             settings_.pop_front();
         }
         shown_ = settings_.front();
+    }
+    params_.digital_gain = shown_.digital;
+}
+
+void Isp3A::CorrectSensitivity(double seen) {
+    if (seen <= 0.0 || settings_.empty()) return;
+    const auto off = [seen](const Setting& setting) {
+        return std::abs(std::log2(setting.exposure * setting.gain / seen));
+    };
+    const double now = off(shown_) - kSureStops;
+    const double next = settings_.size() > 1 ? off(settings_[1]) : INFINITY;
+    const double old = old_.has_value() ? off(*old_) : INFINITY;
+    if (next < std::min(now, old)) {
+        old_ = settings_.front();
+        settings_.pop_front();
+        shown_ = settings_.front();
+    } else if (old < now) {
+        // The next frame shows the one after it.
+        shown_ = *old_;
     }
     params_.digital_gain = shown_.digital;
 }

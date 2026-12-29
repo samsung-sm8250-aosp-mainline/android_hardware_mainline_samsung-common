@@ -143,11 +143,12 @@ void main() {
         // before would become black.
         const vec4 near_gain = brighten(near, here), far_gain = brighten(far, here);
         const float gain = brighten(vec4(middle), here).x;
-        const float light = (value * p.veil.w - dark) * gain;
+        // Nor what is brighter than white, which can not be seen.
+        const float light = min((value * p.veil.w - dark) * gain, 1.0);
         float sum = light;
         for (int i = 0; i < 4; ++i) {
-            sum += (dot(others[i], vec4(0.25)) * p.veil.w - dark) * near_gain[i] +
-                   (dot(others[i + 4], vec4(0.25)) * p.veil.w - dark) * far_gain[i];
+            sum += min((dot(others[i], vec4(0.25)) * p.veil.w - dark) * near_gain[i], 1.0) +
+                   min((dot(others[i + 4], vec4(0.25)) * p.veil.w - dark) * far_gain[i], 1.0);
         }
         const float edge = light - sum / 9.0;
         last_ = ((vec4(level) + colour) * p.veil.w - veil) * brighten(own, here) + veil;
@@ -158,5 +159,6 @@ void main() {
         level += p.sharpen * edge * smoothstep(1.0, 4.0, abs(edge) / sigma);
         last_ = vec4(level) + colour;
     }
-    imageStore(result, block, min(last_, 1.0));
+    // Colours of an HDR image may be brighter than white: see finish().
+    imageStore(result, block, min(last_, kMode == kHdr ? 8.0 : 1.0));
 }

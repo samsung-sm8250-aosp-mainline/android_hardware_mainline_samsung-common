@@ -80,6 +80,10 @@ class Isp3A {
     }
     // Which of these the current frame has, or -1.
     int bracket() const { return shown_.bracket; }
+    // What the sensor made of the light in the current frame turned out to be `seen` rather
+    // than sensitivity(): it was told too late, or sooner than expected. Takes the exposure
+    // before or after when that fits a lot better.
+    void CorrectSensitivity(double seen);
     // Whether the sensor can do that.
     bool can_bracket() const { return exposure_range_.has_value() && line_ns_ > 0.0; }
     // How much brighter AE would have made the image without highlights to protect.
@@ -166,6 +170,8 @@ class Isp3A {
     // Told to the sensor, oldest first, and what the current frame shows.
     std::deque<Setting> settings_;
     Setting shown_;
+    // What frames showed before the oldest of these.
+    std::optional<Setting> old_;
     int64_t timestamp_ns_ = 0;
     int64_t last_timestamp_ns_ = 0;
 

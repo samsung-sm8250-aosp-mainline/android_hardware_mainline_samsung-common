@@ -64,10 +64,12 @@ float reference_frames(ivec2 block) {
 void start(ivec2 block) {
     const vec4 value = texelFetch(history, block, 0);
     const vec4 bend = textureLod(lens, lens_uv(vec2(block) + 0.5), 0.0);
-    const vec4 white = min((kWhite - p.black) * p.gain * bend, p.limit);
+    vec4 white = (kWhite - p.black) * p.gain * bend;
+    if (p.single == 0) white = min(white, p.limit);
     imageStore(merged, block, value);
     // Better than nothing.
-    imageStore(worth, block, vec4(reference_frames(block) * max(whole(value, white), 1e-5) * kWorth));
+    const float share = max(whole(value, white), 1e-5);
+    imageStore(worth, block, vec4(reference_frames(block) * share * kWorth));
 }
 
 void add(ivec2 block) {
@@ -104,9 +106,11 @@ void add(ivec2 block) {
 
     const vec4 bend = textureLod(lens, lens_uv(here), 0.0);
     // `p.gain` is that of the frame.
-    const vec4 white = min((kWhite - p.black) * p.gain * bend, p.limit);
-    const vec4 other_white =
-            min((kWhite - p.black) * p.gain * (p.other_ratio / p.ratio) * bend, p.other_limit);
+    vec4 white = (kWhite - p.black) * p.gain * bend;
+    vec4 other_white = white * (p.other_ratio / p.ratio);
+    // What was denoised is an ordinary image, and has nothing brighter than white.
+    if (kMode == kAddDenoised) white = min(white, p.limit);
+    if (p.single == 0) other_white = min(other_white, p.other_limit);
     const float valid = whole(max(now, max(around[0], around[1])), white);
 
     // Up to what both of them show, they should be the same, but for the noise and

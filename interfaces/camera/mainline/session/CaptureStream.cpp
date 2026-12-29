@@ -42,6 +42,9 @@ constexpr int kMaxStaleFrames = 30;
 // Frames to wait for until an HDR image is complete, at most: the sensor needs two to
 // change the exposure, and some may get lost.
 constexpr int kMaxHdrFrames = 24;
+// Stops from which on the light in a frame is not what it should be, rather than measured
+// badly.
+constexpr double kSureStops = 0.15;
 
 // Shortest time to wait for a frame; some devices take a while to deliver the
 // first one after streaming starts.
@@ -305,7 +308,20 @@ Result<bool> CaptureStream::FinishHdr(I420Image* image) {
         if (!frame->error) {
             IspOptions options;
             SetExposure(&options);
-            const double ratio = sensitivity / isp_3a_.sensitivity();
+            // When the sensor is told does not say for sure which frame shows it first, and the
+            // gain may even change a frame before or after the exposure time. A reference that is
+            // not what it seems to be would spoil the photo: trust what it looks like.
+            const double told = isp_3a_.sensitivity();
+            const double seen = isp_.MeasureLight(*format_, *frame, options) * sensitivity;
+            isp_3a_.CorrectSensitivity(seen);
+            SetExposure(&options);
+            double light = isp_3a_.sensitivity();
+            if (seen > 0.0 && std::abs(std::log2(seen / light)) > kSureStops) light = seen;
+            if (light != told) {
+                LOG(DEBUG) << device_->Info().name << ": a frame has " << light / told
+                           << " times the exposure it should have";
+            }
+            const double ratio = sensitivity / light;
             const size_t planned = plan.exposures().size();
             const HdrPlan::Use use = plan.Next(isp_3a_.bracket(), [&] {
                 return isp_.MeasureBrightest(*format_, *frame, options) * ratio;

@@ -145,6 +145,10 @@ class SoftIsp {
     // the sensor made of the light in the first image.
     bool MergeHdr(const CaptureFormat& format, const CapturedFrame& frame,
                   const IspOptions& options, double ratio);
+    // How much more the sensor made of the light in a frame than in the still image that was
+    // processed last, by comparing the two. 0 when there is no telling.
+    double MeasureLight(const CaptureFormat& format, const CapturedFrame& frame,
+                        const IspOptions& options) const;
     // The light in the brightest parts of a frame, where 1 is the most it can show.
     double MeasureBrightest(const CaptureFormat& format, const CapturedFrame& frame,
                             const IspOptions& options) const;
@@ -176,6 +180,8 @@ class SoftIsp {
     std::vector<uint8_t> gamma_;
     std::array<double, 7> gamma_tone_ = {};
     IspStats stats_;
+    // Some samples of the last still image, for MeasureLight().
+    std::vector<float> still_samples_;
 
     // Lookup tables by BayerColor, and what they were built for. With a
     // matrix the tables are linear 16 bit instead of gamma 8 bit.
@@ -201,6 +207,7 @@ class SoftIsp {
     // Nothing if the frame is unusable.
     std::optional<Source> MakeSource(const CaptureFormat& format, const CapturedFrame& frame,
                                      double analogue_gain) const;
+    static std::vector<float> SampleLight(const Source& source);
     void GatherStats(const Source& source, const IspOptions& options);
     // Fills the statistics of zones. `zone` gives the sums of one: red, green, blue
     // and the greens next to red, or null.

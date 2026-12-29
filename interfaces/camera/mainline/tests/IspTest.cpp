@@ -161,6 +161,36 @@ TEST_F(SoftIspTest, StillHighlightRollOffDoesNotChangePreview) {
     EXPECT_EQ(image_.y()[0], preview);
 }
 
+TEST(SoftIspLightTest, ComparesFrames) {
+    constexpr int kSide = 640;
+    const CaptureFormat format{V4L2_PIX_FMT_SGRBG8, kSide, kSide, {{kSide, kSide * kSide}}};
+    std::vector<uint8_t> data(kSide * kSide);
+    CapturedFrame frame;
+    frame.planes = {{data.data(), data.size()}};
+    // Darker to brighter, and too bright on the right.
+    const auto expose = [&data](double light) {
+        for (int y = 0; y < kSide; ++y) {
+            for (int x = 0; x < kSide; ++x) {
+                data[y * kSide + x] = std::clamp(16.0 + light * x * 0.6, 0.0, 255.0);
+            }
+        }
+    };
+    SoftIsp isp;
+    I420Image image;
+    expose(1.0);
+    // Nothing to compare with.
+    EXPECT_EQ(isp.MeasureLight(format, frame, {}), 0.0);
+    ASSERT_TRUE(isp.Process(format, frame, {}, &image, {.still_gain = 1.0}));
+    EXPECT_NEAR(isp.MeasureLight(format, frame, {}), 1.0, 1e-6);
+    for (const double light : {1.0 / 16, 1.0 / 8, 1.0 / 4, 2.0, 4.0}) {
+        expose(light);
+        EXPECT_NEAR(std::log2(isp.MeasureLight(format, frame, {}) / light), 0.0, 0.2) << light;
+    }
+    // Everything too bright.
+    std::fill(data.begin(), data.end(), 255);
+    EXPECT_EQ(isp.MeasureLight(format, frame, {}), 0.0);
+}
+
 TEST_F(SoftIspTest, HighGainSmoothsFlatAreasWithoutCrossingEdges) {
     Run(64, 64, 64);
     CaptureFormat format{V4L2_PIX_FMT_SGRBG8, kWidth, kHeight, {{kWidth, kWidth * kHeight}}};
@@ -838,6 +868,45 @@ TEST(Isp3ASensorTest, BracketsWithLateFrames) {
         if (isp_3a.bracket() >= 0) seen.push_back(isp_3a.bracket());
     }
     EXPECT_EQ(seen, std::vector<int>{4});
+}
+
+TEST(Isp3ASensorTest, CorrectsBrackets) {
+    // The sensor was told later or sooner than it seems, and shows it one frame off.
+    for (const auto& [told_after_ns, thought_ns] :
+         {std::pair<int64_t, int64_t>{9'000'000, 500'000}, {500'000, 9'000'000}}) {
+        SCOPED_TRACE(told_after_ns);
+        RealSensor sensor(33'333'333, told_after_ns);
+        Isp3A isp_3a(&sensor);
+        isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+        Watch(&sensor, &isp_3a, 500.0, 60);
+        const double usual = isp_3a.sensitivity();
+        isp_3a.StartBracket({1.0 / 16, 1.0 / 8, 1.0 / 4, 4.0});
+        std::vector<int> seen;
+        int wrong = 0;
+        for (int i = 0; i < 10; ++i) {
+            sensor.NextFrame();
+            isp_3a.BeginFrame(sensor.now_ns, sensor.now_ns + thought_ns);
+            const double total = sensor.shown.exposure * sensor.shown.gain / 16.0;
+            wrong += std::abs(std::log2(isp_3a.sensitivity() / total)) > 0.5;
+            isp_3a.CorrectSensitivity(total);
+            EXPECT_DOUBLE_EQ(isp_3a.sensitivity(), total) << i;
+            if (isp_3a.bracket() >= 0) seen.push_back(isp_3a.bracket());
+        }
+        EXPECT_GT(wrong, 0);
+        EXPECT_EQ(seen, (std::vector<int>{0, 1, 2, 3}));
+        EXPECT_DOUBLE_EQ(isp_3a.sensitivity(), usual);
+    }
+
+    // Small differences are not worth it.
+    RealSensor sensor;
+    Isp3A isp_3a(&sensor);
+    isp_3a.Start(RealSensor::kHeight, 33'333'333, sensor.now_ns);
+    Watch(&sensor, &isp_3a, 500.0, 60);
+    const double usual = isp_3a.sensitivity();
+    isp_3a.CorrectSensitivity(1.3 * usual);
+    EXPECT_DOUBLE_EQ(isp_3a.sensitivity(), usual);
+    isp_3a.CorrectSensitivity(0.0);
+    EXPECT_DOUBLE_EQ(isp_3a.sensitivity(), usual);
 }
 
 TEST(Isp3ASensorTest, StopsBrackets) {

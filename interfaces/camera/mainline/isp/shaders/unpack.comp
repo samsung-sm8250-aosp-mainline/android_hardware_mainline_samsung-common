@@ -28,6 +28,44 @@ uvec4 samples(int offset) {
            ((uvec4(low) >> uvec4(0, 2, 4, 6)) & 3u);
 }
 
+// Two rows of 4 samples as two blocks.
+void read_blocks(int offset, out vec4 blocks[2]) {
+    const vec4 top = vec4(samples(offset)), bottom = vec4(samples(offset + p.raw_stride));
+    blocks[0] = vec4(top.xy, bottom.xy);
+    blocks[1] = vec4(top.zw, bottom.zw);
+}
+
+// Defects of the sensor hardly depend on the exposure: a short one shows them a lot brighter
+// than the others do, which would then seem to be of something else. Details show in all
+// colours, defects in one.
+void remove_defects(inout vec4 own[2], ivec2 block, int offset) {
+    if (any(lessThan(block, ivec2(2, 1))) ||
+        any(greaterThan(block + ivec2(4, 2), p.frame / 2))) {
+        return;
+    }
+    const int row = 2 * p.raw_stride;
+    vec4 left[2], right[2], above[2], below[2];
+    read_blocks(offset - 5, left);
+    read_blocks(offset + 5, right);
+    read_blocks(offset - row, above);
+    read_blocks(offset + row, below);
+    const vec4 first = own[0], second = own[1];
+    for (int i = 0; i < 2; ++i) {
+        const vec4 a = i == 0 ? left[1] : first, b = i == 0 ? second : right[0];
+        const vec4 low = min(min(a, b), min(above[i], below[i]));
+        const vec4 high = max(max(a, b), max(above[i], below[i]));
+        const vec4 mean = 0.25 * (a + b + above[i] + below[i]);
+        const vec4 excess = max(max(own[i] - high, low - own[i]), 0.0);
+        const vec4 rest = dot(excess, vec4(1.0)) - excess;
+        const vec4 noise =
+                (p.shot * max(mean - p.black, 0.0) * p.gain + p.read) / (p.gain * p.gain);
+        const vec4 defect = smoothstep(vec4(2.5), vec4(4.0), excess / sqrt(noise + 0.1)) *
+                            clamp(2.5 - 1.25 * rest / max(excess, 1e-6), 0.0, 1.0) *
+                            (1.0 - smoothstep(vec4(16.0), vec4(2.0 * 16.0), excess));
+        own[i] = mix(own[i], mean, defect);
+    }
+}
+
 shared float light[16 * 8];  // of the two blocks of each invocation
 
 float bright(vec4 value) {
@@ -35,6 +73,24 @@ float bright(vec4 value) {
     const vec4 seen =
             kMode != 0 ? min(value, kComparable * min(p.limit, p.other_limit)) : value;
     return dot(seen, vec4(0.25));
+}
+
+// Where the sensor shows no more, the colours are cut off at different amounts of light:
+// white would become pink. Those that are not cut off tell how bright it is at least.
+vec4 restore(vec4 value, vec4 white) {
+    const vec4 cut = smoothstep(vec4(0.92), vec4(0.985), value / white);
+    if (all(equal(cut, vec4(0.0)))) return value;
+    const int red = p.red.x + 2 * p.red.y;
+    const ivec2 green = ivec2(red ^ 1, red ^ 2);
+    const float others = 0.5 * (value[red] + value[3 - red]);
+    for (int i = 0; i < 2; ++i) {
+        value[green[i]] = mix(value[green[i]], max(value[green[i]], others), cut[green[i]]);
+    }
+    const float least = 0.5 * (value[green.x] + value[green.y]);
+    value[red] = mix(value[red], max(value[red], least), cut[red]);
+    value[3 - red] = mix(value[3 - red], max(value[3 - red], least), cut[3 - red]);
+    // Nothing tells the colour once all of them are cut off.
+    return mix(value, vec4(dot(value, vec4(0.25))), min(min(cut.x, cut.y), min(cut.z, cut.w)));
 }
 
 void main() {
@@ -50,12 +106,15 @@ void main() {
         }
     } else if (block.x < work.z && block.y < work.w) {
         const int offset = p.raw_offset + block.y * 2 * p.raw_stride + block.x / 2 * 5;
-        const uvec4 top = samples(offset), bottom = samples(offset + p.raw_stride);
+        vec4 values[2];
+        read_blocks(offset, values);
+        if (kMode == kExposure) remove_defects(values, block, offset);
         const vec4 gain =
                 p.gain * textureLod(lens, lens_uv(vec2(block) + vec2(1.0, 0.5)), 0.0);
         for (int i = 0; i < 2; ++i) {
-            const vec4 value = min((vec4(top[i * 2], top[i * 2 + 1], bottom[i * 2],
-                                         bottom[i * 2 + 1]) - p.black) * gain, p.limit);
+            vec4 value = (values[i] - p.black) * gain;
+            value = kMode == kExposure ? restore(value, (1023.0 - p.black) * gain)
+                                       : min(value, p.limit);
             // Below 0 is noise, too: cutting it off would brighten the shadows.
             imageStore(mosaic, block + ivec2(i, 0), value);
             light[self] += bright(value);

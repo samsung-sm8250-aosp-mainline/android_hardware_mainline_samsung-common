@@ -48,6 +48,12 @@ constexpr int kMaxSharpnessRows = 400;
 // from one block that is looked at to the next one.
 constexpr double kBrightestShare = 0.001;
 constexpr int kBrightestStep = 16;
+// To compare the light in two frames: the pixels from one sample to the next, below what
+// they have to be, how bright both together, and how many of them it takes.
+constexpr int kLightStep = 32;
+constexpr float kMostLight = 0.8f;
+constexpr float kLeastLight = 0.04f;
+constexpr int kLeastSamples = 40;
 
 int Reflect(int i, int n) {
     return i < 0 ? -i : i >= n ? 2 * n - 2 - i : i;
@@ -315,6 +321,7 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
     // Binned output also has to have an even size.
     const bool half = options.half && w >= 4 && h >= 4;
     const bool still = !half && options.still_gain > 0.0;
+    if (still) still_samples_ = SampleLight(source);
     region_ = {0, 0, w, h};
     if (options.region.width > 0 && options.region.height > 0) {
         // Multiples of 4 start a group of any packing.
@@ -433,6 +440,45 @@ bool SoftIsp::ForHdr(const CaptureFormat& format, const CapturedFrame& frame,
     job.white = source->white;
     job.rendering = &noise;
     return function(job);
+}
+
+double SoftIsp::MeasureLight(const CaptureFormat& format, const CapturedFrame& frame,
+                             const IspOptions& options) const {
+    const auto source = MakeSource(format, frame, options.analogue_gain);
+    if (!source.has_value()) return 0.0;
+    const std::vector<float> samples = SampleLight(*source);
+    if (samples.size() != still_samples_.size()) return 0.0;
+    double now = 0.0, then = 0.0;
+    int count = 0;
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const float a = samples[i], b = still_samples_[i];
+        if (a > kMostLight || b > kMostLight || a + b < kLeastLight) continue;
+        now += a;
+        then += b;
+        ++count;
+    }
+    return count >= kLeastSamples && then > 0.0 ? std::max(now / then, 0.0) : 0.0;
+}
+
+std::vector<float> SoftIsp::SampleLight(const Source& source) {
+    // Green is what most light is in.
+    int green = 0;
+    while (source.bayer.pattern[green] == BayerColor::kRed ||
+           source.bayer.pattern[green] == BayerColor::kBlue) {
+        ++green;
+    }
+    std::vector<float> samples;
+    samples.reserve(ChunkCount(source.height, kLightStep) *
+                    static_cast<size_t>(ChunkCount(source.width, kLightStep)));
+    const double scale = 1.0 / (source.white - source.black);
+    for (int y = green / 2; y < source.height; y += kLightStep) {
+        const uint8_t* const row = source.data + static_cast<size_t>(y) * source.stride;
+        for (int x = green % 2; x < source.width; x += kLightStep) {
+            samples.push_back(static_cast<float>(
+                    (SampleAt(source.bayer, row, x) - source.black) * scale));
+        }
+    }
+    return samples;
 }
 
 double SoftIsp::MeasureBrightest(const CaptureFormat& format, const CapturedFrame& frame,

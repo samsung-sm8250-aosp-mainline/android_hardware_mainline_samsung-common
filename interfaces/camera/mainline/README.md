@@ -417,11 +417,19 @@ A still capture with the scene mode `HDR` (and the control mode
    noise it has. As nothing is cut off in the reference, edges and moving things
    in front of the sky leave no holes in it, but only a little more noise.
 4. `HdrLook` finds out how to show that on an ordinary screen, from a small
-   version of it: the brightest parts have to become darker, and what a lot of
-   the image consists of, such as a cloudy sky, keeps its contrast. With a lot of
-   contrast everything else gets 5/6 EV darker, shadows less so. A guided filter
-   keeps this from making halos around edges. `spatial` applies it, to every
-   sample where it is in its block, so that edges do not get a colour.
+   version of it. Its curves are those of Samsung's own camera on this
+   generation of devices: the more contrast there is, the brighter the middle
+   gets compared with the highlights, while what is black stays so. A guided
+   filter keeps this from making halos around edges. `spatial` applies it, to
+   every sample where it is in its block, so that edges do not get a colour.
+5. `develop` or `direct` make colours that are too bright for the screen paler
+   instead of cutting them off, and leave out those that only come from the
+   strong contrast at an edge.
+
+When the sensor is told to change the exposure does not say for sure which frame
+shows it first. `Isp3A` has a guess, and `SoftIsp::MeasureLight()` compares each
+frame with the ordinary one: that counts if they differ. Defects of the sensor are
+removed from every raw frame, as a short exposure shows them the most.
 
 It takes as long as the sensor needs for these frames and a few more, up to 1 s
 in the dark, in which the preview stands still. An image without anything too
