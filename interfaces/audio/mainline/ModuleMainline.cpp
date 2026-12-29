@@ -288,6 +288,9 @@ struct ModuleMainline::VoiceSession {
 
     // The call volume goes to mixer controls that playback uses as well.
     void RestoreVolumeLocked(const routing::Endpoint* next = nullptr) {
+        if (next == nullptr && active_rx_ != nullptr && routing_->UseCount(*active_rx_) > 1) {
+            next = active_rx_;
+        }
         std::vector<std::string> elements;
         if (next != nullptr && next->card == saved_card_) {
             elements = PlaybackMixerElementsFor(*inventory_, next);
